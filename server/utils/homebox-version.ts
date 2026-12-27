@@ -1,5 +1,5 @@
 /** Homebox versions the terminal has been checked against (see docs/homebox-api-notes.md). */
-export const TESTED_HOMEBOX_VERSIONS = ['0.27.0']
+export const TESTED_HOMEBOX_VERSIONS = ['0.27.0', '0.27.1']
 
 /** Homebox can be upgraded while the terminal runs, so the version is re-read this often. */
 export const VERSION_MAX_AGE_MS = 5 * 60_000

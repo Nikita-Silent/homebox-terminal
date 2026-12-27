@@ -145,6 +145,7 @@ describe('homebox version', () => {
     expect(parseVersion('0.27.1-rc.1')).toEqual([0, 27, 1])
     expect(parseVersion('dev')).toBeNull()
     expect(describeVersion('v0.27.0')).toEqual({ version: '0.27.0', tested: true })
+    expect(describeVersion('v0.27.1')).toEqual({ version: '0.27.1', tested: true })
     expect(describeVersion('v0.26.2')).toEqual({ version: '0.26.2', tested: false })
     expect(describeVersion('v0.28.3')).toEqual({ version: '0.28.3', tested: false })
     expect(describeVersion('')).toEqual({ version: null, tested: false })
