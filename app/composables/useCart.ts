@@ -47,11 +47,12 @@ export function useCart() {
 
   /**
    * Undo of a removal: `before` is the cart as it was. Its lines come back in their old order and
-   * with their quantities; anything scanned in since stays after them.
+   * with their quantities; anything scanned in since stays after them. Only the latter are cut at the
+   * limit: `before` may hold 31 lines, the last one sent and waiting for its answer.
    */
   function restore(before: CartLine[]) {
     const added = lines.value.filter(line => !before.some(b => b.item.id === line.item.id))
-    lines.value = [...before, ...added].slice(0, CART_LIMIT)
+    lines.value = [...before, ...added.slice(0, Math.max(0, CART_LIMIT - before.length))]
   }
 
   const count = computed(() => lines.value.length)

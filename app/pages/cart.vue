@@ -220,12 +220,15 @@ async function recheckBusy() {
   const busy = open.filter(line => lineState(line.item.id).error?.code === 'BUSY')
   if (!busy.length) return
   await refreshItems(busy)
+  // A check of the whole cart has started meanwhile and covers these lines: a new one would discard it half-way.
+  if (open.some(line => lineState(line.item.id).loading)) return
   await previewAll(busy)
 }
 
 const debouncedPreview = useDebounceFn(() => previewAll(), 250)
 watch(
-  () => [target.value?.id, lines.value.map(l => `${l.item.id}:${l.quantity}:${l.item.quantity}`).join(',')],
+  // One string: an array would be new, hence «changed», every time an item is read again.
+  () => [target.value?.id, ...lines.value.map(l => `${l.item.id}:${l.quantity}:${l.item.quantity}:${l.item.location?.id}`)].join(),
   () => debouncedPreview(),
 )
 

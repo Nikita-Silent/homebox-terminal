@@ -456,6 +456,87 @@ describe('cart page', () => {
     expect(moveButton(page).attributes('disabled')).toBeUndefined()
   }, 10_000)
 
+  it('checks only the busy line again and keeps the choice made in another one', async () => {
+    const asked: string[] = []
+    registerEndpoint('/api/transfers/preview', { method: 'POST', handler: async (event) => {
+      const { itemId } = await readBody(event)
+      asked.push(itemId)
+      if (itemId === 'a') throw createError({ statusCode: 409, data: { code: 'BUSY', message: 'Ещё не закончено' } })
+      return preview('b', { kind: 'merge', mergeCandidates: [item('x', 35, { assetId: '000-017' }), item('y', 5, { assetId: '000-028' })] })
+    } })
+    useCart().add(item('a'))
+    useCart().add(item('b', 40))
+    const page = await mountSuspended(CartPage)
+    scan('SHELF2')
+    await settle(600)
+    const choice = () => page.findAll('[role="radio"]').find(b => b.text().includes('000-017'))!
+    await choice().trigger('click')
+    asked.length = 0
+    await settle(3600)
+    expect(asked.length).toBeGreaterThan(0)
+    expect(new Set(asked)).toEqual(new Set(['a']))
+    expect(choice().attributes('aria-checked')).toBe('true')
+  }, 10_000)
+
+  it('does not discard a check of the whole cart that starts while a busy line is read again', async () => {
+    previews.a = { error: [409, 'BUSY', 'Ещё не закончено'] }
+    useCart().add(item('a'))
+    useCart().add(item('b', 40))
+    const page = await mountSuspended(CartPage)
+    scan('SHELF2')
+    await settle(600)
+
+    const gate = () => {
+      let open!: () => void
+      const wait = new Promise<void>((resolve) => {
+        open = resolve
+      })
+      return { open, wait }
+    }
+    const reading = gate()
+    const checking = gate()
+    let rereads = 0
+    let checks = 0
+    registerEndpoint('/api/items/a', async () => {
+      rereads++
+      await reading.wait
+      return { ...item('a'), locationPath: [] }
+    })
+    registerEndpoint('/api/transfers/preview', { method: 'POST', handler: async (event) => {
+      const { itemId } = await readBody(event)
+      if (itemId === 'a') throw createError({ statusCode: 409, data: { code: 'BUSY', message: 'Ещё не закончено' } })
+      checks++
+      await checking.wait
+      return preview('b')
+    } })
+    await vi.waitFor(() => expect(rereads).toBe(1), 4000)
+    useCart().lines.value[1]!.quantity = 2
+    await vi.waitFor(() => expect(checks).toBe(1), 2000)
+    reading.open()
+    await settle(100)
+    checking.open()
+    await settle(100)
+    expect(page.find('#line-b').text()).toContain('Появится новая запись')
+  }, 10_000)
+
+  it('checks a line again when the item turns out to lie elsewhere', async () => {
+    const asked: string[] = []
+    registerEndpoint('/api/items/a', async () => {
+      await new Promise(resolve => setTimeout(resolve, 700))
+      return { ...item('a', 1, { location: { id: 'room', name: 'Помещение А' } }), locationPath: [] }
+    })
+    registerEndpoint('/api/transfers/preview', { method: 'POST', handler: async (event) => {
+      const { expectedLocationId } = await readBody(event)
+      asked.push(expectedLocationId)
+      return preview('a', { kind: 'whole' })
+    } })
+    useCart().add(item('a'))
+    await mountSuspended(CartPage)
+    scan('SHELF2')
+    await settle(1300)
+    expect(asked).toEqual(['shelf', 'room'])
+  })
+
   it('removes only the record that is gone, not another one with the same name', async () => {
     registerEndpoint('/api/items/a', () => {
       throw createError({ statusCode: 404, data: { code: 'NOT_FOUND', message: 'Не найдено' } })
