@@ -67,7 +67,7 @@ describe('search screen', () => {
     await settle(0)
     expect((page.find('#search').element as HTMLInputElement).value).toBe('')
     expect(page.findAll('a[href^="/item/"]')).toHaveLength(0)
-    expect(route().query.q).toBeUndefined()
+    await vi.waitFor(() => expect(route().query.q).toBeUndefined())
   })
 
   it('opens the card for a scanned item and the shelf for a scanned shelf label', async () => {
@@ -189,8 +189,7 @@ describe('item card', () => {
   it('jumps to the move screen when a shelf is scanned', async () => {
     await mountPage(CardPage, { route: `/item/${ID}` })
     scan('SHELF2')
-    await settle()
-    expect(route().fullPath).toBe(`/item/${ID}/move?to=shelf2`)
+    await vi.waitFor(() => expect(route().fullPath).toBe(`/item/${ID}/move?to=shelf2`))
   })
 
   it('reports an unknown item', async () => {
