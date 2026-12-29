@@ -175,6 +175,12 @@ const headline = computed(() => {
             На старом месте «{{ pathText(result.source.path) || result.source.location?.name }}» осталось {{ result.source.quantity }} шт.
           </template>
           Данные уже в Homebox.
+          <p
+            v-if="result.message"
+            class="mt-2 text-xl font-semibold"
+          >
+            {{ result.message }}
+          </p>
         </div>
 
         <div

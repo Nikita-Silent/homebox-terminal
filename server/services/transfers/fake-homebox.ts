@@ -141,6 +141,14 @@ export function createFakeHomebox() {
       return path
     }),
 
+    getByAssetId: (assetId: string) => call('getByAssetId', [assetId], () => {
+      // Like Homebox: «000-011», «000011» and «11» all match; the result carries no photo ids.
+      const wanted = Number(assetId.replace('-', ''))
+      return [...entities.values()]
+        .filter(e => Number(e.assetId.replace('-', '')) === wanted)
+        .map(e => ({ ...e, imageId: undefined, thumbnailId: undefined }))
+    }),
+
     patchEntity: (patch: HbEntityPatch) => call('patchEntity', [patch], () => {
       const e = mustGet(patch.id)
       if (patch.parentId !== undefined) e.parent = summary(patch.parentId)
@@ -189,13 +197,6 @@ export function createFakeHomebox() {
     },
     async checkAccess() {
       if (access !== 'ok') throw new HomeboxError(access === 'unauthorized' ? 401 : 0, access)
-    },
-    async getByAssetId(assetId: string) {
-      // Like Homebox: «000-011», «000011» and «11» all match; the result carries no photo ids.
-      const wanted = Number(assetId.replace('-', ''))
-      return [...entities.values()]
-        .filter(e => Number(e.assetId.replace('-', '')) === wanted)
-        .map(e => clone({ ...e, imageId: undefined, thumbnailId: undefined }))
     },
     async getLocationTree() {
       return tree(null)

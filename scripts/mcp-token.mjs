@@ -1,5 +1,5 @@
 // MCP tokens of the terminal's employees. In the container:
-//   docker compose exec terminal node mcp-token.mjs issue '<сотрудник>' '<название>' | list | revoke <id>
+//   docker compose exec terminal node mcp-token.mjs issue [--transfer] '<сотрудник>' '<название>' | list | revoke <id>
 // stdout of `issue` is the token alone; everything else goes to stderr.
 import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import { existsSync } from 'node:fs'
@@ -22,6 +22,10 @@ const db = new DatabaseSync(path, { timeout: 5000 })
 
 const [command, ...args] = process.argv.slice(2)
 
+// Without the flag the token only reads.
+const transfer = command === 'issue' && args.includes('--transfer')
+if (transfer) args.splice(args.indexOf('--transfer'), 1)
+
 if (command === 'issue' && args.length === 2 && args[1].trim()) {
   const [employee, name] = args
   const id = randomUUID()
@@ -30,10 +34,10 @@ if (command === 'issue' && args.length === 2 && args[1].trim()) {
   const expiresAt = new Date(now + 90 * DAY_MS).toISOString()
   // One statement: an employee disabled at the same moment is not left with a token.
   const { changes } = db.prepare(`INSERT INTO api_tokens (id, user_id, name, token_hash, scope, created_at, expires_at)
-    SELECT ?, id, ?, ?, 'read', ?, ? FROM users WHERE name = ? AND active = 1`)
-    .run(id, name.trim(), createHash('sha256').update(token).digest('hex'), new Date(now).toISOString(), expiresAt, employee)
+    SELECT ?, id, ?, ?, ?, ?, ? FROM users WHERE name = ? AND active = 1`)
+    .run(id, name.trim(), createHash('sha256').update(token).digest('hex'), transfer ? 'transfer' : 'read', new Date(now).toISOString(), expiresAt, employee)
   if (!changes) fail(`Нет работающего сотрудника «${employee}». Имя — точно как на странице «Сотрудники».`)
-  console.error(`Токен ${id} для «${employee}», только чтение, до ${expiresAt.slice(0, 10)}`)
+  console.error(`Токен ${id} для «${employee}», ${transfer ? 'чтение и перемещение' : 'только чтение'}, до ${expiresAt.slice(0, 10)}`)
   console.log(token)
 }
 else if (command === 'list' && !args.length) {
@@ -50,5 +54,5 @@ else if (command === 'revoke' && args.length === 1) {
   console.error(`Токен ${args[0]} отозван`)
 }
 else {
-  fail('Команды: issue \'<сотрудник>\' \'<название>\' | list | revoke <id>')
+  fail('Команды: issue [--transfer] \'<сотрудник>\' \'<название>\' | list | revoke <id>')
 }

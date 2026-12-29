@@ -131,6 +131,10 @@ const days = computed(() => {
 
 function outcome(entry: JournalEntry) {
   if (entry.status !== 'done') return entry.message ?? ''
+  return [doneOutcome(entry), entry.message].filter(Boolean).join('. ')
+}
+
+function doneOutcome(entry: JournalEntry) {
   const uid = entry.target?.assetId ? `UID ${entry.target.assetId}` : ''
   switch (entry.kind) {
     case 'whole': return 'Запись перенесена целиком'
@@ -410,6 +414,16 @@ const customInvalid = computed(() => period.value === 'custom' && !range.value)
                 :class="entry.status === 'pending' ? 'hatch-pending px-2' : entry.status === 'needs_attention' ? 'hatch-attention px-2' : 'bg-ink px-2 text-paper'"
               ><span :class="entry.status !== 'failed' && 'bg-paper px-1 text-ink'">{{ STATUS_LABEL[entry.status] }}</span></span>
               {{ outcome(entry) }}
+            </p>
+            <p
+              v-if="entry.via"
+              class="mt-2 text-base font-semibold break-words"
+            >
+              <Badge
+                variant="outline"
+                class="t-label mr-1 rounded-none border-[3px] border-ink text-base text-current"
+              >MCP</Badge>
+              {{ entry.via.name }}
             </p>
           </div>
 

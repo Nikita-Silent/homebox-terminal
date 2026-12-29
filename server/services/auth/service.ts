@@ -29,6 +29,14 @@ export interface SignedIn {
   user: UserAccount
 }
 
+/** A valid MCP token and the employee it acts for. */
+export interface ApiToken {
+  id: string
+  name: string
+  scope: 'read' | 'transfer'
+  user: Actor
+}
+
 export type AuthService = ReturnType<typeof createAuthService>
 
 interface UserRow {
@@ -121,8 +129,9 @@ export function createAuthService(options: AuthServiceOptions) {
     touchSession: db.prepare('UPDATE sessions SET last_seen_at = ? WHERE token_hash = ?'),
     deleteSession: db.prepare('DELETE FROM sessions WHERE token_hash = ?'),
     deleteUserSessions: db.prepare('DELETE FROM sessions WHERE user_id = ?'),
-    apiToken: db.prepare(`SELECT t.id FROM api_tokens t JOIN users u ON u.id = t.user_id
-      WHERE t.token_hash = ? AND t.scope = 'read' AND t.expires_at > ? AND u.active = 1`),
+    apiToken: db.prepare(`SELECT t.id, t.name, t.scope, u.id AS user_id, u.name AS user_name
+      FROM api_tokens t JOIN users u ON u.id = t.user_id
+      WHERE t.token_hash = ? AND t.scope IN ('read', 'transfer') AND t.expires_at > ? AND u.active = 1`),
     deleteUserApiTokens: db.prepare('DELETE FROM api_tokens WHERE user_id = ?'),
     deleteStaleSessions: db.prepare('DELETE FROM sessions WHERE last_seen_at < ? OR created_at < ?'),
   }
@@ -194,10 +203,11 @@ export function createAuthService(options: AuthServiceOptions) {
     return toAccount(row)
   }
 
-  /** Id of a valid MCP token (issued by scripts/mcp-token.mjs), or `null`. An unknown scope is not valid. */
-  function authenticateApiToken(token: string): string | null {
-    const row = q.apiToken.get(hashToken(token), now()) as { id: string } | undefined
-    return row?.id ?? null
+  /** A valid MCP token (issued by scripts/mcp-token.mjs), or `null`. An unknown scope is not valid. */
+  function authenticateApiToken(token: string): ApiToken | null {
+    const row = q.apiToken.get(hashToken(token), now()) as
+      (Pick<ApiToken, 'id' | 'name' | 'scope'> & { user_id: string, user_name: string }) | undefined
+    return row ? { id: row.id, name: row.name, scope: row.scope, user: { id: row.user_id, name: row.user_name } } : null
   }
 
   function signOut(token: string | undefined) {

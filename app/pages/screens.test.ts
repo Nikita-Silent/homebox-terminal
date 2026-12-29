@@ -470,6 +470,24 @@ describe('journal page', () => {
     expect(page.find('a[href="/result/a"]').exists()).toBe(true)
   })
 
+  it('marks the moves made through MCP with the token, and only them', async () => {
+    registerEndpoint('/api/admin/journal', () => ({
+      entries: [
+        entry('a', '2026-10-15T09:21:00', { via: { id: 'token', name: 'Claude Code, ноутбук' }, message: 'UID 000-017 есть и у другой записи.' }),
+        entry('b', '2026-10-15T09:20:00'),
+      ],
+      total: 2, totalQuantity: 6, actors: [],
+    }))
+    const page = await mountPage(JournalPage, { route: '/admin/journal' })
+    await settle()
+    const [mcp, terminal] = ['a', 'b'].map(id => page.find(`a[href="/result/${id}"]`))
+    expect(mcp!.text()).toContain('Иван')
+    expect(mcp!.text()).toMatch(/MCP\s*Claude Code, ноутбук/)
+    expect(mcp!.text()).toContain('(стало 38 шт.). UID 000-017 есть и у другой записи.')
+    expect(terminal!.text()).toContain('Иван')
+    expect(terminal!.text()).not.toContain('MCP')
+  })
+
   it('sends the chosen period, employee and search, and keeps them in the address', async () => {
     const page = await mountPage(JournalPage, { route: '/admin/journal' })
     await settle()

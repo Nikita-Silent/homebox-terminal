@@ -495,6 +495,10 @@ const finishedGroups = computed(() => FINISHED
           class="size-5"
           :stroke-width="2.5"
         /></span>
+        <span
+          v-else-if="result.message"
+          class="w-full"
+        >{{ result.message }}</span>
       </NuxtLink>
     </section>
 

@@ -160,6 +160,11 @@ Given('в Homebox {string} с полки {string} отправили в архи
   theRecord(w(state), name, shelf).archived = true
 })
 
+Given('в Homebox полку {string} отправили в архив', (state, shelf: string) => {
+  const s = w(state)
+  s.hb.get(ensureShelf(s, shelf))!.archived = true
+})
+
 Given('в Homebox {string} с полки {string} переложили на полку {string}', async (state, name: string, from: string, to: string) => {
   const s = w(state)
   await s.hb.port.patchEntity({ id: theRecord(s, name, from).id, parentId: ensureShelf(s, to) })
@@ -200,6 +205,15 @@ Given('связь с Homebox оборвётся после шага {string}', (
       fired = true
       throw new HomeboxError(0, 'связь оборвалась')
     }
+  })
+})
+
+Given('в Homebox одновременно создадут запись с тем же UID, что у новой', (state) => {
+  const s = w(state)
+  s.hb.setFault((method, _args, when) => {
+    if (method !== 'renameEntity' || when !== 'after') return
+    const { assetId } = s.hb.items().at(-1)!
+    addRecord(s, 'Чужая запись', 'Склад', 1, { assetId })
   })
 })
 

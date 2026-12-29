@@ -6,12 +6,13 @@ import type {
   TransferInput,
   TransferResult,
   TransferStatus,
+  Via,
 } from '../../../shared/types/terminal'
 
 /** The part of the Homebox client the transfer service depends on (lets tests use a fake). */
 export type HomeboxPort = Pick<
   HomeboxClient,
-  'getEntity' | 'listItems' | 'getPath' | 'patchEntity' | 'duplicateEntity' | 'renameEntity' | 'deleteEntity'
+  'getEntity' | 'listItems' | 'getByAssetId' | 'getPath' | 'patchEntity' | 'duplicateEntity' | 'renameEntity' | 'deleteEntity'
 >
 
 /** What the saga will do. Fixed when the operation is first accepted. */
@@ -72,6 +73,8 @@ export interface TransferRecord {
   status: TransferStatus
   /** Who confirmed the transfer. Absent in records made before sign-in existed. */
   actor?: Actor | null
+  /** The MCP token it came through. Absent for the terminal. */
+  via?: Via
   input: TransferInput
   plan: TransferPlan
   context: TransferContext

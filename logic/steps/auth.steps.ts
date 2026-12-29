@@ -21,6 +21,8 @@ interface AuthWorld extends World {
   signedInAs: string | null
   authError: TransferError | null
   mcpToken: string | null
+  /** The token issued before `mcpToken`. */
+  oldMcpToken: string | null
   mcpError: string | null
 }
 
@@ -41,6 +43,7 @@ Before(async (state) => {
   s.signedInAs = null
   s.authError = null
   s.mcpToken = null
+  s.oldMcpToken = null
   s.mcpError = null
 })
 
@@ -209,19 +212,23 @@ function tokenCommand(s: AuthWorld, ...args: string[]) {
   }).trim()
 }
 
-When('на сервере выпускают токен для {string}', (state, name: string) => {
-  const s = a(state)
+function issueToken(s: AuthWorld, name: string, ...flags: string[]) {
+  s.oldMcpToken = s.mcpToken
   s.mcpToken = null
   s.mcpError = null
   try {
-    s.mcpToken = tokenCommand(s, 'issue', name, 'Claude Code')
+    s.mcpToken = tokenCommand(s, 'issue', ...flags, name, 'Claude Code')
   }
   catch (error) {
     s.mcpError = (error as { stderr: string }).stderr
   }
   // The command uses the real clock.
   s.now = new Date()
-})
+}
+
+When('на сервере выпускают токен для {string}', (state, name: string) => issueToken(a(state), name))
+
+When('на сервере выпускают токен с правом перемещать для {string}', (state, name: string) => issueToken(a(state), name, '--transfer'))
 
 When('токен отзывают', (state) => {
   const s = a(state)
@@ -252,6 +259,21 @@ Then('токен действует', (state) => {
 Then('токен не действует', (state) => {
   const s = a(state)
   expect(s.auth.authenticateApiToken(s.mcpToken!)).toBeNull()
+})
+
+Then('токен только читает', (state) => {
+  const s = a(state)
+  expect(s.auth.authenticateApiToken(s.mcpToken!)?.scope).toBe('read')
+})
+
+Then('прежний токен только читает', (state) => {
+  const s = a(state)
+  expect(s.auth.authenticateApiToken(s.oldMcpToken!)?.scope).toBe('read')
+})
+
+Then('токен читает и перемещает', (state) => {
+  const s = a(state)
+  expect(s.auth.authenticateApiToken(s.mcpToken!)?.scope).toBe('transfer')
 })
 
 Then('выпуск отклонён с сообщением {string}', (state, text: string) => {
