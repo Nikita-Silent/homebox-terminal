@@ -21,6 +21,8 @@ interface AuthWorld extends World {
   signedInAs: string | null
   authError: TransferError | null
   mcpToken: string | null
+  /** The token issued before `mcpToken`. */
+  oldMcpToken: string | null
   mcpError: string | null
 }
 
@@ -41,6 +43,7 @@ Before(async (state) => {
   s.signedInAs = null
   s.authError = null
   s.mcpToken = null
+  s.oldMcpToken = null
   s.mcpError = null
 })
 
@@ -210,6 +213,7 @@ function tokenCommand(s: AuthWorld, ...args: string[]) {
 }
 
 function issueToken(s: AuthWorld, name: string, ...flags: string[]) {
+  s.oldMcpToken = s.mcpToken
   s.mcpToken = null
   s.mcpError = null
   try {
@@ -262,6 +266,11 @@ Then('токен только читает', (state) => {
   expect(s.auth.authenticateApiToken(s.mcpToken!)?.scope).toBe('read')
 })
 
+Then('прежний токен только читает', (state) => {
+  const s = a(state)
+  expect(s.auth.authenticateApiToken(s.oldMcpToken!)?.scope).toBe('read')
+})
+
 Then('токен читает и перемещает', (state) => {
   const s = a(state)
   expect(s.auth.authenticateApiToken(s.mcpToken!)?.scope).toBe('transfer')
@@ -283,15 +292,6 @@ When(
   '{string} переносит {int} шт. {string} с полки {string} на полку {string}',
   async (state, who: string, quantity: number, name: string, from: string, to: string) => {
     await transfer(w(state), { quantity, name, from, to, actor: actorOf(who) })
-  },
-)
-
-When(
-  'ИИ-клиент переносит по этому токену {int} шт. {string} с полки {string} на полку {string}',
-  async (state, quantity: number, name: string, from: string, to: string) => {
-    const s = a(state)
-    const token = s.auth.authenticateApiToken(s.mcpToken!)!
-    await transfer(w(state), { quantity, name, from, to, actor: token.user, via: { id: token.id, name: token.name } })
   },
 )
 
@@ -335,15 +335,3 @@ Then(
     }))
   },
 )
-
-Then('в журнале у {string} {int} шт. с пометкой MCP и токеном {string}', (state, who: string, quantity: number, token: string) => {
-  expect(journal(a(state))).toContainEqual(expect.objectContaining({
-    actor: expect.objectContaining({ name: who }), quantity, via: expect.objectContaining({ name: token }),
-  }))
-})
-
-Then('в журнале у {string} {int} шт. без пометки MCP', (state, who: string, quantity: number) => {
-  const entry = journal(a(state)).find(e => e.actor?.name === who && e.quantity === quantity)
-  expect(entry).toBeDefined()
-  expect(entry!.via).toBeUndefined()
-})

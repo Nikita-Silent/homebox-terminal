@@ -52,6 +52,7 @@ const COPY_WAIT_MS = 120_000
 /** Homebox answers 500 («database is locked») when requests coincide; a moment later the step goes through. */
 const STEP_TRIES = 5
 const MAX_SERVER_ERRORS = 5
+const UID_UNCHECKED = 'UID не удалось проверить, сверьте его до печати этикетки.'
 /** How long a question about an operation waits for its request to be accepted or refused. */
 const RESULT_WAIT_MS = 10_000
 
@@ -164,6 +165,7 @@ export function createTransferService(deps: TransferServiceDeps) {
   async function loadLocation(id: string) {
     const location = await loadEntity(id, 'Локация не найдена в Homebox')
     if (!location.entityType.isLocation) throw new TransferError('VALIDATION', 'Выбранное место не является локацией')
+    if (location.archived) throw new TransferError('NOT_FOUND', `«${location.name}» в архиве Homebox`)
     return location
   }
 
@@ -234,11 +236,12 @@ export function createTransferService(deps: TransferServiceDeps) {
     return path.map(p => ({ id: p.id, name: p.name }))
   }
 
-  async function preview(input: TransferPreviewInput): Promise<TransferPreview> {
+  /** `mergeWhole: false` — the whole quantity is not offered to be merged: that would delete the source record. */
+  async function preview(input: TransferPreviewInput, { mergeWhole = true } = {}): Promise<TransferPreview> {
     refuseBusy([input.itemId])
     const [source, target] = await Promise.all([loadItem(input.itemId), loadLocation(input.targetLocationId)])
     const { whole, canMerge } = await validate(input, source, target, listAllShared)
-    const candidates = canMerge ? await findMergeCandidates(source, target.id) : []
+    const candidates = canMerge && (mergeWhole || !whole) ? await findMergeCandidates(source, target.id) : []
     if (!whole && !candidates.length) refuseLongName(source)
     const suggestedMergeIntoId = candidates.length === 1 ? candidates[0]!.id : null
     const [itemPath, targetPath] = await Promise.all([homebox.getPath(source.id), locationPath(target)])
@@ -415,11 +418,16 @@ export function createTransferService(deps: TransferServiceDeps) {
 
   /**
    * Homebox gives the same UID to records made at the same moment. Our copies are made one at a time,
-   * but someone may create a record in Homebox itself. UID 0 means that numbering is off there.
+   * but someone may create a record in Homebox itself. The move is over, so no failure here changes it.
    */
-  async function sharedUidNotice({ assetId }: HbEntity) {
-    if (!Number(assetId.replace('-', '')) || (await homebox.getByAssetId(assetId)).length < 2) return undefined
-    return `UID ${assetId} есть и у другой записи. Исправьте его в Homebox, прежде чем печатать этикетку.`
+  async function uidNotice(assetId: string) {
+    try {
+      if ((await homebox.getByAssetId(assetId)).length < 2) return null
+      return `UID ${assetId} есть и у другой записи. Исправьте его в Homebox, прежде чем печатать этикетку.`
+    }
+    catch {
+      return UID_UNCHECKED
+    }
   }
 
   async function runStep(record: TransferRecord, step: StepName) {
@@ -523,7 +531,6 @@ export function createTransferService(deps: TransferServiceDeps) {
           setStep(record, step, { status: 'sent' })
           await homebox.renameEntity(copy.id, copy.name.slice(marker.length))
         }
-        record.notice = await sharedUidNotice(copy)
         setStep(record, step, { status: 'done' })
       }
     }
@@ -605,7 +612,8 @@ export function createTransferService(deps: TransferServiceDeps) {
         }
       }
       record.status = 'done'
-      record.message = record.notice ?? null
+      // Stays if the terminal stops before the check below is over.
+      record.message = record.plan.kind === 'split' ? UID_UNCHECKED : null
     }
     catch (error) {
       const steps = Object.values(record.steps)
@@ -646,6 +654,11 @@ export function createTransferService(deps: TransferServiceDeps) {
     }
     record.result = toResult(record)
     save(record)
+    if (record.status === 'done' && record.plan.kind === 'split') {
+      record.message = await uidNotice(record.copyAssetId ?? '')
+      record.result = toResult(record)
+      save(record)
+    }
     return record.result
   }
 
@@ -707,8 +720,8 @@ export function createTransferService(deps: TransferServiceDeps) {
     }
     const record = journal.get(opId)
     if (!record) return null
-    // Results stored before sign-in existed lack who/when.
-    return record.result ? { ...record.result, actor: record.actor ?? null, createdAt: record.createdAt } : toResult(record)
+    // Results stored before sign-in existed lack who/when, those finished by a version without MCP lack `via`.
+    return record.result ? { ...record.result, actor: record.actor ?? null, createdAt: record.createdAt, via: record.via } : toResult(record)
   }
 
   /** Finishes operations interrupted by a crash or a Homebox outage. */

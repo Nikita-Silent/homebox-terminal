@@ -1,11 +1,13 @@
 // Reading and moving through the official client, against the real Homebox.
 // TLS belongs to the reverse proxy, so the tests only send the header it would set.
 import { execFileSync } from 'node:child_process'
-import { DatabaseSync } from 'node:sqlite'
+import { createServer } from 'node:http'
+import type { AddressInfo } from 'node:net'
 import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/client'
 import { ADMIN, E2E_DIR, state, TERMINAL_URL } from './env'
 import { apiSignIn, expect, signIn, STAFF, test } from './fixtures'
 import { startTerminal } from './global-setup'
+import { HOMEBOX_URL } from './homebox'
 
 const HTTPS = { 'x-forwarded-proto': 'https' }
 
@@ -145,37 +147,47 @@ test.describe('MCP', () => {
   })
 
   test('finishes a split after the terminal is killed in the middle of the copy', async ({ hb, uniq }) => {
-    // Usually a couple of seconds. If the request did not get to Homebox, the terminal waits two minutes before it copies again.
-    test.setTimeout(240_000)
     const from = await hb.location(uniq('Полка А'))
     const to = await hb.location(uniq('Полка Б'))
     const name = uniq('Прожектор')
     const item = await hb.item(name, from.id, 10)
-    const token = moving('e2e-kill')
-    const client = await connect(token)
-    const opId = await newOpId(client)
+    const opId = crypto.randomUUID()
     const input = { opId, itemId: item.id, targetLocationId: to.id, quantity: 3, expectedQuantity: 10, expectedLocationId: from.id, mergeIntoId: null }
-    const lost = expect(call(client, 'transfer_item', input)).rejects.toThrow()
 
-    const db = new DatabaseSync(`${E2E_DIR}/journal.sqlite`, { readOnly: true })
-    const row = db.prepare('SELECT record FROM transfers WHERE op_id = ?')
-    const record = () => JSON.parse((row.get(opId) as { record: string } | undefined)?.record ?? 'null')
-    while (!record()?.steps.copy) await new Promise(resolve => setImmediate(resolve))
-    // The step is written down just before the request: let the request leave.
-    await new Promise(resolve => setTimeout(resolve, 4))
+    // Between the terminal and Homebox: the copy is made, and the terminal is killed instead of getting the answer.
+    const proxy = createServer(async (request, response) => {
+      const chunks: Buffer[] = []
+      for await (const chunk of request) chunks.push(chunk)
+      const answer = await fetch(`${HOMEBOX_URL}${request.url}`, {
+        method: request.method,
+        headers: { 'authorization': request.headers.authorization ?? '', 'content-type': 'application/json' },
+        body: chunks.length ? Buffer.concat(chunks) : undefined,
+      })
+      const body = await answer.text()
+      if (request.url!.endsWith('/duplicate')) {
+        expect(answer.ok).toBe(true)
+        process.kill(state().terminalPid, 'SIGKILL')
+        return
+      }
+      response.writeHead(answer.status, { 'content-type': 'application/json' }).end(body)
+    })
+    await new Promise<void>(resolve => proxy.listen(0, '127.0.0.1', resolve))
+    const token = moving('e2e-kill')
     process.kill(state().terminalPid, 'SIGKILL')
-    await lost
-    expect(record().status).toBe('pending')
-    db.close()
+    await startTerminal(state().token, `http://127.0.0.1:${(proxy.address() as AddressInfo).port}`)
+    await expect(connect(token).then(client => call(client, 'transfer_item', input))).rejects.toThrow('fetch failed')
+    proxy.closeAllConnections()
+    proxy.close()
+    const marked = async () => (await hb.request<{ items: unknown[] | null }>('GET', `/entities?includeArchived=true&q=${encodeURIComponent(`hbt:${opId}`)}`)).items ?? []
+    expect(await marked()).toHaveLength(1)
 
     await startTerminal(state().token)
     const again = await connect(token)
-    await expect.poll(async () => (await call(again, 'get_operation', { opId })).data.status, { timeout: 200_000, intervals: [1000] }).toBe('done')
+    await expect.poll(async () => (await call(again, 'get_operation', { opId })).data.status, { timeout: 40_000, intervals: [1000] }).toBe('done')
     expect((await call(again, 'transfer_item', input)).data).toMatchObject({ status: 'done', source: { quantity: 7 }, target: { quantity: 3 } })
     expect((await hb.itemsIn(from.id)).map(i => [i.name, i.quantity])).toEqual([[name, 7]])
     expect((await hb.itemsIn(to.id)).map(i => [i.name, i.quantity])).toEqual([[name, 3]])
-    const left = await hb.request<{ items: unknown[] | null }>('GET', `/entities?includeArchived=true&q=${encodeURIComponent(`hbt:${opId}`)}`)
-    expect(left.items ?? []).toEqual([])
+    expect(await marked()).toEqual([])
     await again.close()
   })
 

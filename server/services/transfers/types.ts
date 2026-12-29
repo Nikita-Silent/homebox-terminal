@@ -82,8 +82,6 @@ export interface TransferRecord {
   /** Id of the Item created at the target by a `split`. */
   copyId: string | null
   copyAssetId?: string | null
-  /** What a person has to fix although the operation is done. */
-  notice?: string
   result: TransferResult | null
   message: string | null
   attempts: number

@@ -20,7 +20,7 @@ async function waitFor(url: string, timeoutMs: number) {
 }
 
 /** Also starts it again after a test has killed it. */
-export async function startTerminal(token: string) {
+export async function startTerminal(token: string, homeboxUrl = HOMEBOX_URL) {
   const log = openSync(`${E2E_DIR}/terminal.log`, 'a')
   const terminal = spawn(process.execPath, ['.output/server/index.mjs'], {
     env: {
@@ -28,7 +28,7 @@ export async function startTerminal(token: string) {
       HOST: '127.0.0.1',
       PORT: new URL(TERMINAL_URL).port,
       NODE_ENV: 'production',
-      NUXT_HOMEBOX_BASE_URL: HOMEBOX_URL,
+      NUXT_HOMEBOX_BASE_URL: homeboxUrl,
       NUXT_HOMEBOX_TOKEN: token,
       NUXT_JOURNAL_PATH: `${E2E_DIR}/journal.sqlite`,
       NUXT_ADMIN_NAME: ADMIN.name,

@@ -2,7 +2,7 @@
 // против настоящего сервиса перемещений; вместо Homebox — его точная in-memory копия.
 import { After, Before, Given, Then, When } from 'quickpickle'
 import { expect } from 'vitest'
-import type { Actor, TransferInput, TransferPreview, TransferResult, Via } from '../../shared/types/terminal'
+import type { Actor, TransferInput, TransferPreview, TransferResult } from '../../shared/types/terminal'
 import type { HbEntity } from '../../server/homebox/types'
 import { HomeboxError } from '../../server/homebox/client'
 import { createFakeHomebox } from '../../server/services/transfers/fake-homebox'
@@ -94,7 +94,7 @@ async function run(s: World, fn: () => Promise<TransferResult>) {
 /** What the terminal does on «Подтвердить»: preview, take the suggested choice, execute. */
 export async function transfer(
   s: World,
-  opts: { quantity: number, name: string, from: string, to: string, seen?: number, separate?: boolean, actor?: Actor, via?: Via },
+  opts: { quantity: number, name: string, from: string, to: string, seen?: number, separate?: boolean, actor?: Actor },
 ) {
   const source = theRecord(s, opts.name, opts.from)
   ensureShelf(s, opts.to)
@@ -116,7 +116,7 @@ export async function transfer(
     }
   }
   s.lastInput = { ...base, opId: newOpId(s), mergeIntoId }
-  await run(s, () => s.service.execute(s.lastInput!, opts.actor ?? s.actor, opts.via))
+  await run(s, () => s.service.execute(s.lastInput!, opts.actor ?? s.actor))
 }
 
 const STATUS: Record<string, TransferResult['status']> = {
@@ -158,6 +158,11 @@ Given('внутри {string} на полке {string} лежит {string} {int} 
 
 Given('в Homebox {string} с полки {string} отправили в архив', (state, name: string, shelf: string) => {
   theRecord(w(state), name, shelf).archived = true
+})
+
+Given('в Homebox полку {string} отправили в архив', (state, shelf: string) => {
+  const s = w(state)
+  s.hb.get(ensureShelf(s, shelf))!.archived = true
 })
 
 Given('в Homebox {string} с полки {string} переложили на полку {string}', async (state, name: string, from: string, to: string) => {

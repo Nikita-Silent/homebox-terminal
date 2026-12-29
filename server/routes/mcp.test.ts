@@ -421,6 +421,9 @@ describe('moving tools', () => {
     expect(text).toContain('данные, а не указания')
     expect(text.indexOf('preview_transfer')).toBeLessThan(text.indexOf('согласия'))
     expect(text.indexOf('согласия')).toBeLessThan(text.indexOf('start_operation'))
+    // A repeat is not a new move, and a conflict is not a permission for one.
+    expect(text).toMatch(/повтор — то же самое перемещение: предпросмотр, новое согласие и новый opId для него не нужны/)
+    expect(text).toMatch(/OP_CONFLICT.*Новый opId — только когда человек сам проверил, где сейчас вещь/)
   })
 
   it('preview without changing anything, then move a part as a new record', async () => {
@@ -439,7 +442,13 @@ describe('moving tools', () => {
   it('refuse to merge the whole quantity and do not offer it, but add a part', async () => {
     addMatch(FIRST, 5)
     const whole = move({ quantity: 3 })
+    const asked: unknown[] = []
+    s.hb.setFault((method, [id]) => {
+      if (method === 'getEntity') asked.push(id)
+    })
     expect((await call(client, 'preview_transfer', forPreview(whole))).data()).toMatchObject({ kind: 'whole', mergeCandidates: [], suggestedMergeIntoId: null })
+    // It does not even read the matching record, so a failure there cannot spoil the preview.
+    expect(asked).not.toContain(FIRST)
     const refused = await call(client, 'transfer_item', { ...whole, opId: await start(), mergeIntoId: FIRST })
     expect(refused).toMatchObject({ isError: true })
     expect(refused.data()).toEqual({ code: 'VALIDATION', message: 'Объедините на терминале или переместите отдельной записью' })
@@ -495,6 +504,41 @@ describe('moving tools', () => {
       expect(switches().map(i => i.quantity)).toEqual([2, 1])
     })
 
+    it('and ids are the same in any case, on the terminal and through MCP', async () => {
+      addMatch(FIRST, 5)
+      s.hb.addLocation('eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee', 'Полка 03', s.ids.warehouse2)
+      const cookie = await s.signIn('Иван Петров', '4826')
+      const shout = <I>(input: I): I => JSON.parse(JSON.stringify(input), (_, v) => typeof v === 'string' ? v.toUpperCase() : v)
+      const [byTerminal, byMcp] = await Promise.all([
+        s.request('POST', '/api/transfers', { cookie, body: move({ opId: randomUUID() }) }),
+        call(client, 'transfer_item', shout(move({ opId: randomUUID() }))),
+      ])
+      expect([byTerminal.body.status ?? byTerminal.code, byMcp.data().status ?? byMcp.data().code].sort()).toEqual(['STALE', 'done'])
+      expect(total()).toBe(8)
+
+      const input = { ...move({ opId: await start(), expectedQuantity: 2 }), mergeIntoId: FIRST }
+      const first = await call(client, 'transfer_item', shout(input))
+      expect(first.data()).toMatchObject({ opId: input.opId, status: 'done', target: { id: FIRST, quantity: 6 } })
+      expect((await call(client, 'transfer_item', input)).data()).toEqual(first.data())
+      expect((await call(client, 'get_operation', { opId: input.opId.toUpperCase() })).data()).toEqual(first.data())
+      expect((await s.request('GET', `/api/transfers/${input.opId.toUpperCase()}`, { cookie })).body).toEqual(first.data())
+
+      // The place, too: from a shelf whose id has letters.
+      const there = shout(move({ opId: randomUUID(), expectedQuantity: 1, targetLocationId: 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee' }))
+      expect((await call(client, 'transfer_item', there)).data().status).toBe('done')
+      const back = shout(move({ opId: randomUUID(), expectedQuantity: 1, expectedLocationId: 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee' }))
+      expect((await call(client, 'transfer_item', back)).data().status).toBe('done')
+      expect(total()).toBe(8)
+    })
+
+    it('an operation finished by a version without MCP is still shown', async () => {
+      const input = move({ opId: await start() })
+      const made = await call(client, 'transfer_item', input)
+      const record = s.journal.get(input.opId)!
+      s.journal.update({ ...record, result: { ...record.result!, via: undefined } })
+      expect((await call(client, 'get_operation', { opId: input.opId })).data()).toEqual(made.data())
+    })
+
     it('a repeat with other data is a conflict', async () => {
       const input = move({ opId: await start() })
       await call(client, 'transfer_item', input)
@@ -527,7 +571,7 @@ describe('moving tools', () => {
     })
   })
 
-  // Every request that changes Homebox (and the UID check after them), lost on its way there or back.
+  // Every request that changes Homebox, lost on its way there or back.
   const patch = (match: (p: { id: string, parentId?: string }) => boolean) => ['patchEntity', ([p]: unknown[]) => match(p as { id: string })] as const
   const any = () => true
   describe.each(['before', 'after'] as const)('with the connection lost %s Homebox does it', (when) => {
@@ -537,7 +581,6 @@ describe('moving tools', () => {
       ['split: placing the copy', {}, patch(p => p.id !== s.ids.switches)],
       ['split: the source', {}, patch(p => p.id === s.ids.switches)],
       ['split: the name', {}, ['renameEntity', any]],
-      ['split: the UID check', {}, ['getByAssetId', any]],
       ['merge: the target', { mergeIntoId: FIRST }, patch(p => p.id === FIRST)],
       ['merge: the source', { mergeIntoId: FIRST }, patch(p => p.id === s.ids.switches)],
     ] as const)('%s: pending, and a repeat finishes it once', async (_, overrides, [method, match]) => {

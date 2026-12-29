@@ -600,18 +600,15 @@ describe('a question about an operation that is still being accepted', () => {
 })
 
 describe('the UID of a new record', () => {
-  /** Someone creates a record in Homebox at the same moment, and it gets the UID of the copy. */
-  function collide(assetId?: string) {
-    hb.setFault((method, _args, when) => {
-      if (method !== 'renameEntity' || when !== 'after') return
-      const copy = hb.items().find(i => i.id.startsWith('copy-'))!
-      if (assetId) copy.assetId = assetId
-      hb.addItem('stranger', 'Чужая запись', 'shelf-a', { assetId: copy.assetId })
-    })
-  }
+  const uidCheck = (check: (when: 'before' | 'after') => void) => hb.setFault((method, _args, when) => {
+    if (method === 'getByAssetId') check(when)
+  })
 
   it('that another record has too is reported, though the move is done', async () => {
-    collide()
+    // Someone creates a record in Homebox at the same moment, and it gets the UID of the copy.
+    uidCheck((when) => {
+      if (when === 'before') hb.addItem('stranger', 'Чужая запись', 'shelf-a', { assetId: hb.items().find(i => i.id.startsWith('copy-'))!.assetId })
+    })
     const request = input()
     const result = await service.execute(request, ACTOR)
     expect(result).toMatchObject({ status: 'done', message: expect.stringMatching(/^UID 000-\d{3} есть и у другой записи/) })
@@ -619,18 +616,37 @@ describe('the UID of a new record', () => {
     expect(await service.execute(request, ACTOR)).toEqual(result)
   })
 
-  it('is checked again when the first check got no answer', async () => {
-    failOnce('getByAssetId', 'before')
+  it.each([0, 400, 401, 403, 404, 422, 429, 500, 502])('that cannot be checked (%i) leaves the move done and is not asked for again', async (status) => {
+    let asked = 0
     const request = input()
-    expect((await service.execute(request, ACTOR)).status).toBe('pending')
-    collide()
-    hb.addItem('stranger', 'Чужая запись', 'shelf-a', { assetId: hb.items().find(i => i.id.startsWith('copy-'))!.assetId })
-    expect((await service.resumePending())[0]).toMatchObject({ status: 'done', message: expect.stringContaining('есть и у другой записи') })
+    uidCheck(() => {
+      asked++
+      // By now the move is already in the journal as done.
+      expect(journal.get(request.opId)).toMatchObject({ status: 'done', result: { status: 'done', target: { quantity: 1 } } })
+      throw new HomeboxError(status, 'injected failure')
+    })
+    const result = await service.execute(request, ACTOR)
+    expect(result).toMatchObject({ status: 'done', target: { quantity: 1 }, message: 'UID не удалось проверить, сверьте его до печати этикетки.' })
+    expect(await service.resumePending()).toEqual([])
+    expect(await service.execute(request, ACTOR)).toEqual(result)
+    expect(asked).toBe(1)
+    // The record is free for the next move.
+    expect((await service.execute(input({ expectedQuantity: 2 }), ACTOR)).status).toBe('done')
   })
+})
 
-  it('is not checked when Homebox does not number records', async () => {
-    collide('000-000')
-    expect(await service.execute(input(), ACTOR)).toMatchObject({ status: 'done', message: null })
+describe('an archived shelf', () => {
+  it('is refused as a target, but an accepted move there is finished', async () => {
+    failOnce('patchEntity', 'before')
+    const accepted = input({ itemId: 'router', expectedQuantity: 1 })
+    expect((await service.execute(accepted, ACTOR)).status).toBe('pending')
+    hb.get('shelf-b')!.archived = true
+
+    const { opId: _, mergeIntoId: __, ...preview } = input()
+    await expect(service.preview(preview)).rejects.toMatchObject({ code: 'NOT_FOUND' })
+    await expect(service.execute(input(), ACTOR)).rejects.toMatchObject({ code: 'NOT_FOUND' })
+    expect(hb.get('switches')).toMatchObject({ quantity: 3, parent: { id: 'shelf-a' } })
+    expect(await service.resumePending()).toMatchObject([{ opId: accepted.opId, status: 'done' }])
   })
 })
 
