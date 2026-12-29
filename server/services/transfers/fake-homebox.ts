@@ -146,7 +146,7 @@ export function createFakeHomebox() {
       const wanted = Number(assetId.replace('-', ''))
       return [...entities.values()]
         .filter(e => Number(e.assetId.replace('-', '')) === wanted)
-        .map(e => ({ ...e, imageId: undefined, thumbnailId: undefined }))
+        .map(e => ({ ...e, imageId: undefined }))
     }),
 
     patchEntity: (patch: HbEntityPatch) => call('patchEntity', [patch], () => {
@@ -220,7 +220,7 @@ export function createFakeHomebox() {
       e.imageId = photo.id
       attachments.set(`${entityId}/${photo.id}`, { type: photo.type, body: photo.body ?? new Uint8Array([1, 2, 3]) })
       if (photo.thumbnail) {
-        e.thumbnailId = photo.thumbnail.id
+        e.attachments = [{ id: photo.id, thumbnail: { id: photo.thumbnail.id } }]
         attachments.set(`${entityId}/${photo.thumbnail.id}`, { type: photo.thumbnail.type, body: new Uint8Array([4, 5]) })
       }
     },

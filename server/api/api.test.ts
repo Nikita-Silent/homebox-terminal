@@ -247,8 +247,10 @@ describe('photo proxy', () => {
 
   it('falls back to the photo while Homebox has no thumbnail yet', async () => {
     s.hb.addPhoto(s.ids.switches, { id: 'photo-1', type: 'image/png' })
-    const res = await s.request('GET', `/api/items/${s.ids.switches}/image`, { cookie: staff, query: { size: 'thumb' } })
+    const res = await s.request('GET', `/api/items/${s.ids.switches}/image`, { cookie: staff, query: { size: 'thumb', v: 'photo-1' } })
     expect(res.headers.get('content-type')).toBe('image/png')
+    // The browser must not keep the big photo for a day once there is a thumbnail.
+    expect(res.headers.get('cache-control')).toBe('private, max-age=300')
   })
 
   it('refuses SVG and other non-raster «photos»', async () => {

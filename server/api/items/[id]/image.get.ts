@@ -21,15 +21,15 @@ export default defineTerminalHandler(async (event) => {
   const entity = await homebox.getEntity(id)
   if (!entity.imageId) throw new TransferError('NOT_FOUND', 'У оборудования нет фото')
 
-  const attachmentId = size === 'thumb' ? entity.thumbnailId || entity.imageId : entity.imageId
-  const response = await homebox.getAttachment(entity.id, attachmentId)
+  const thumbnailId = size === 'thumb' ? entity.attachments?.find(a => a.id === entity.imageId)?.thumbnail?.id : undefined
+  const response = await homebox.getAttachment(entity.id, thumbnailId ?? entity.imageId)
   const type = (response.headers.get('content-type') ?? '').split(';')[0]!.trim().toLowerCase()
   if (!IMAGE_TYPES.has(type)) throw new TransferError('NOT_FOUND', 'Вложение не является фотографией')
 
   setResponseHeaders(event, {
     'Content-Type': type,
-    // A versioned URL never changes its content; an unversioned one is rechecked soon.
-    'Cache-Control': v === entity.imageId ? 'private, max-age=86400, immutable' : 'private, max-age=300',
+    // A versioned URL never changes its content; an unversioned one, or a photo in place of its future thumbnail, is rechecked soon.
+    'Cache-Control': v === entity.imageId && (size === 'full' || thumbnailId) ? 'private, max-age=86400, immutable' : 'private, max-age=300',
     'X-Content-Type-Options': 'nosniff',
     'Content-Security-Policy': 'default-src \'none\'; sandbox',
   })

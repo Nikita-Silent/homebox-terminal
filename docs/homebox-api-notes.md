@@ -91,9 +91,11 @@
 
 ## Фото
 
-- У записи `imageId` — основное фото (primary photo attachment) и `thumbnailId` — уменьшенная копия
+- У записи `imageId` — основное фото (primary photo attachment). В списках (`GET /v1/entities`) рядом есть `thumbnailId` — уменьшенная копия
   ~500 px в WebP, которую Homebox делает сам вскоре после загрузки. Обе отдаются тем же
   `GET /v1/entities/{id}/attachments/{attachmentId}`. До генерации миниатюры `thumbnailId` пуст.
+  `GET /v1/entities/{id}` поля `thumbnailId` не отдаёт: миниатюра там в `attachments[].thumbnail.id` у вложения с id `imageId`
+  (проверено на 0.27.1).
 - `GET /v1/assets/{assetId}` фото не отдаёт (`imageId` пуст); терминал берёт его из `GET /v1/entities/{id}`.
 - Тип вложения «photo» не проверяет содержимое: в тестовой базе есть «фото» с `text/plain`,
   а SVG со скриптом принимается. Прокси терминала отдаёт только растровые форматы.

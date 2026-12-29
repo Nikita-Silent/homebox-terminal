@@ -20,8 +20,6 @@ export interface HbEntitySummary {
   quantity: number
   archived: boolean
   imageId?: string
-  /** Homebox makes a ~500px WebP of the primary photo; absent until it is generated. */
-  thumbnailId?: string
   createdAt: string
   updatedAt: string
   entityType: HbEntityType
@@ -61,6 +59,8 @@ export interface HbEntity extends HbEntitySummary {
   warrantyDetails: string
   warrantyExpires: string
   fields: HbEntityField[] | null
+  /** Homebox makes a ~500px WebP of a photo; absent until it is generated. Lists call it `thumbnailId`, a single record does not. */
+  attachments?: { id: string, thumbnail?: { id: string } | null }[] | null
   children?: HbEntitySummary[] | null
 }
 

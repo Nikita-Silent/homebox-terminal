@@ -39,7 +39,7 @@ export async function withPhotos<T extends HbEntitySummary>(items: T[]): Promise
   const homebox = useHomebox()
   return Promise.all(items.map(async (item) => {
     if (item.entityType.isLocation || item.imageId) return item
-    const { imageId, thumbnailId } = await homebox.getEntity(item.id)
-    return imageId ? { ...item, imageId, thumbnailId } : item
+    const { imageId } = await homebox.getEntity(item.id)
+    return imageId ? { ...item, imageId } : item
   }))
 }
