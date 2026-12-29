@@ -7,8 +7,9 @@ const SAFE_METHODS = new Set(['GET', 'HEAD', 'OPTIONS'])
  * - Host allowlist (NUXT_ALLOWED_HOSTS) against DNS rebinding from a page on the internet.
  * - Writes accept only JSON from the terminal's own origin. A cross-site form or
  *   `no-cors` fetch cannot send `application/json`, and a CORS preflight is never answered.
+ * - A body over 64 KB is refused before anyone parses it: sign-in is open to everybody on the network.
  */
-export default defineEventHandler((event) => {
+export default defineEventHandler(async (event) => {
   if (!event.path.startsWith('/api/')) return
 
   const host = (getRequestHeader(event, 'host') ?? '').toLowerCase()
@@ -33,4 +34,12 @@ export default defineEventHandler((event) => {
     }
     if (originHost !== host) throw toHttpError(new TransferError('VALIDATION', 'Запрос с чужого сайта отклонён'))
   }
+
+  const body = await readLimitedBody(event)
+  if (!body) {
+    const data = { code: 'VALIDATION', message: 'Запрос больше 64 КБ' }
+    throw createError({ statusCode: 413, statusMessage: data.code, message: data.message, data })
+  }
+  // `readBody` in the handlers takes it from here: the stream is already read.
+  event._requestBody = body
 })

@@ -1,3 +1,7 @@
+import { createServer, request as httpRequest } from 'node:http'
+import type { ClientRequest, Server } from 'node:http'
+import type { AddressInfo, Socket } from 'node:net'
+import { toNodeListener } from 'h3'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { HomeboxError } from '../homebox/client'
 import type { TestServer } from '../test/nitro'
@@ -145,6 +149,52 @@ describe('request guards', () => {
     }
     const same = await s.request('POST', '/api/auth/logout', { body: {}, cookie: staff, headers: { origin: `http://${HOST}` } })
     expect(same.status).toBe(200)
+  })
+
+  describe('over real HTTP', () => {
+    let server: Server
+    const send = (headers: Record<string, string> = {}) => httpRequest({
+      port: (server.address() as AddressInfo).port, path: '/api/auth/login', method: 'POST', headers: { host: HOST, ...json, ...headers },
+    })
+    const answer = (upload: ClientRequest) => new Promise<{ status: number, data: { code: string } }>((resolve, reject) => {
+      upload.on('error', reject).on('response', async (response) => {
+        let text = ''
+        for await (const chunk of response.setEncoding('utf8')) text += chunk
+        resolve({ status: response.statusCode!, data: JSON.parse(text).data })
+      })
+    })
+    beforeEach(async () => {
+      server = createServer(toNodeListener(s.app))
+      await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+    })
+    afterEach(() => {
+      server.closeAllConnections()
+      server.close()
+    })
+
+    it('refuses a sign-in body over 64 KB with 413, with and without Content-Length', async () => {
+      const sized = (bytes: number) => JSON.stringify({ pad: 'x'.repeat(bytes - 10) })
+      for (const headers of [{}, { 'transfer-encoding': 'chunked' }]) {
+        const fits = send(headers)
+        fits.end(sized(64 * 1024))
+        expect(await answer(fits)).toMatchObject({ status: 422, data: { code: 'VALIDATION' } })
+        const large = send(headers)
+        large.end(sized(64 * 1024 + 1))
+        expect(await answer(large)).toMatchObject({ status: 413, data: { code: 'VALIDATION' } })
+      }
+    })
+
+    it('hangs up on an endless body', async () => {
+      const socket = new Promise<Socket>(resolve => server.once('connection', resolve))
+      const upload = send()
+      const closed = new Promise(resolve => upload.on('close', resolve))
+      const answered = answer(upload)
+      const feed = setInterval(() => upload.write(Buffer.alloc(16 * 1024, 'x')), 1)
+      expect((await answered).status).toBe(413)
+      await closed
+      clearInterval(feed)
+      expect((await socket).bytesRead).toBeLessThan(1024 * 1024)
+    })
   })
 
   it('lets reads through without an Origin check', async () => {

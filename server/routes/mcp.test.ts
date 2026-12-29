@@ -462,6 +462,16 @@ describe('moving tools', () => {
     expect(switches().map(i => i.quantity)).toEqual([2, 6])
   })
 
+  it('move a record with 0 pieces as a whole, and never merge it away', async () => {
+    s.hb.get(s.ids.switches)!.quantity = 0
+    addMatch(FIRST, 5)
+    const none = move({ quantity: 0, expectedQuantity: 0 })
+    expect((await call(client, 'preview_transfer', forPreview(none))).data()).toMatchObject({ kind: 'whole', mergeCandidates: [] })
+    expect((await call(client, 'transfer_item', { ...none, opId: await start(), mergeIntoId: FIRST })).data().code).toBe('VALIDATION')
+    expect((await call(client, 'transfer_item', { ...none, opId: await start() })).data()).toMatchObject({ status: 'done', kind: 'whole', sourceRemoved: false })
+    expect(switches().map(i => [i.parent?.id, i.quantity])).toEqual([[s.ids.shelf2, 0], [s.ids.shelf2, 5]])
+  })
+
   it('leave the choice to a person when several records match', async () => {
     addMatch(FIRST, 5)
     addMatch(SECOND, 7)
@@ -476,7 +486,7 @@ describe('moving tools', () => {
     const asked = vi.fn()
     s.hb.setFault(asked)
     const opId = randomUUID()
-    for (const input of [{ quantity: 0 }, { quantity: 1.5 }, { quantity: 2 ** 53 }, { expectedQuantity: -1 }, { opId: 'x' }, { mergeIntoId: undefined }, { force: true }]) {
+    for (const input of [{ quantity: -1 }, { quantity: 1.5 }, { quantity: 2 ** 53 }, { expectedQuantity: -1 }, { opId: 'x' }, { mergeIntoId: undefined }, { force: true }]) {
       const refused = await call(client, 'transfer_item', move({ opId, ...input }))
       expect(refused.text, JSON.stringify(input)).toContain('Input validation error')
       expect(refused.isError).toBe(true)
@@ -489,6 +499,7 @@ describe('moving tools', () => {
     expect(await code({ expectedQuantity: 4 })).toBe('STALE')
     expect(await code({ expectedLocationId: s.ids.shelf2 })).toBe('STALE')
     expect(await code({ quantity: 4 })).toBe('VALIDATION')
+    expect(await code({ quantity: 0 })).toBe('VALIDATION')
     s.hb.get(s.ids.switches)!.archived = true
     expect(await code({})).toBe('NOT_FOUND')
     expect(await journal()).toEqual([])

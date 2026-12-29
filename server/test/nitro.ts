@@ -68,6 +68,7 @@ export async function installNitroGlobals() {
     import('../utils/homebox-link'),
     import('../utils/auth'),
     import('../utils/allowed-hosts'),
+    import('../utils/body'),
     import('../utils/inventory'),
   ])
   for (const mod of modules) {
@@ -162,6 +163,10 @@ export async function createTestServer(config: Partial<TestConfig> = {}) {
   resetHomeboxLink()
 
   const app = h3.createApp()
+  // `request` below has no Node stream behind it: the body comes from the web request.
+  app.use(h3.defineEventHandler((event) => {
+    if (event.web) event.node.req.iterator = () => (event.web!.request!.body ?? [])[Symbol.asyncIterator]()
+  }))
   app.use((await import('../middleware/01.security')).default)
   app.use((await import('../middleware/02.auth')).default)
   const router = h3.createRouter()
