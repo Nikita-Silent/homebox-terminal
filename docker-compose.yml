@@ -1,11 +1,24 @@
+# The terminal. Started by `docker compose up -d --build` or by Arcane, see README.md. Settings come from .env next to this file.
+name: homebox-terminal
+
 services:
   terminal:
+    # Built here on every start and published nowhere; without `pull_policy` the image would be looked for in a registry.
+    image: homebox-terminal:local
     build: .
+    pull_policy: build
     restart: unless-stopped
+    # Defaults rather than required values: the first Git Sync of Arcane reads this file before .env exists.
     ports:
-      - "3000:3000"
-    env_file: .env
+      - "${TERMINAL_BIND:-127.0.0.1:3000}:3000"
     environment:
+      NUXT_HOMEBOX_BASE_URL: ${NUXT_HOMEBOX_BASE_URL:-}
+      NUXT_HOMEBOX_TOKEN: ${NUXT_HOMEBOX_TOKEN:-}
+      NUXT_ALLOWED_HOSTS: ${NUXT_ALLOWED_HOSTS:-}
+      NUXT_ADMIN_NAME: ${NUXT_ADMIN_NAME:-Администратор}
+      NUXT_ADMIN_PIN: ${NUXT_ADMIN_PIN:-}
+      NUXT_JOURNAL_RETENTION_YEARS: ${NUXT_JOURNAL_RETENTION_YEARS:-5}
+      NUXT_SESSION_IDLE_MINUTES: ${NUXT_SESSION_IDLE_MINUTES:-15}
       NUXT_JOURNAL_PATH: /data/journal.sqlite
     volumes:
       - journal:/data
@@ -16,6 +29,19 @@ services:
       interval: 30s
       timeout: 40s
       start_period: 20s
+    logging:
+      driver: json-file
+      options:
+        max-size: 50m
+        max-file: "5"
 
+# A network of its own, or the one of a Homebox running on this machine: the two lines of .env go together.
+networks:
+  default:
+    name: ${HOMEBOX_NETWORK:-homebox-terminal_default}
+    external: ${HOMEBOX_NETWORK_EXTERNAL:-false}
+
+# Fixed name: the journal survives a move of the folder and a new name of the project.
 volumes:
   journal:
+    name: homebox-terminal_journal
