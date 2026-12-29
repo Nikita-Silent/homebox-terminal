@@ -237,18 +237,63 @@ describe('a container with items inside', () => {
     await expect(service.execute(boxMove({ quantity: 1 }), ACTOR)).rejects.toMatchObject({ code: 'VALIDATION' })
   })
 
-  it('is looked up once for previews that coincide, and anew for every move', async () => {
+  it('is looked up once for a whole cart, and anew for every check and every move', async () => {
     const reads: string[] = []
     hb.setFault((method, args, when) => {
       if (when === 'before' && method === 'listItems' && !(args[0] as { parentIds?: string[] }).parentIds) reads.push(method)
     })
     const { opId: _op, mergeIntoId: _merge, ...preview } = boxMove({ quantity: 1 })
-    await Promise.all(Array.from({ length: 5 }, () => service.preview(preview)))
+    await service.previewAll(Array.from({ length: 30 }, () => preview))
     expect(reads).toHaveLength(1)
-    await service.preview(preview)
+    // Something is put into the box between two checks: the second one sees it.
+    hb.addItem('drill', 'Дрель', 'box')
+    expect(await service.previewAll([preview])).toMatchObject([{ status: 'rejected', reason: { code: 'VALIDATION' } }])
     expect(reads).toHaveLength(2)
-    await Promise.all([service.preview(preview), service.execute(boxMove({ quantity: 1 }), ACTOR)])
+    const move = service.execute(boxMove({ quantity: 1 }), ACTOR)
+    await Promise.all([service.previewAll([preview, preview]), expect(move).rejects.toMatchObject({ code: 'VALIDATION' })])
     expect(reads).toHaveLength(4)
+  })
+
+  it('is checked in a cart without asking twice what its lines share, a few requests at a time', async () => {
+    const previews = Array.from({ length: 30 }, (_, i) => {
+      hb.addItem(`cable-${i}`, `Кабель ${i}`, 'shelf-a', { quantity: 5 })
+      return { itemId: `cable-${i}`, targetLocationId: 'shelf-b', quantity: 1, expectedQuantity: 5, expectedLocationId: 'shelf-a' }
+    })
+    let reads = 0
+    let running = 0
+    let most = 0
+    const slow = <A extends unknown[], R>(read: (...args: A) => Promise<R>) => async (...args: A) => {
+      reads++
+      most = Math.max(most, ++running)
+      await new Promise(resolve => setTimeout(resolve, 1))
+      running--
+      return read(...args)
+    }
+    const port = { ...hb.port, getEntity: slow(hb.port.getEntity), listItems: slow(hb.port.listItems), getPath: slow(hb.port.getPath) }
+    const checks = await createTransferService({ homebox: port, journal }).previewAll(previews)
+    expect(checks.map(check => check.status === 'fulfilled' && check.value.item.id)).toEqual(previews.map(p => p.itemId))
+    // Every item, then once: the shelf, its items, the full list, the paths of both shelves.
+    expect(reads).toBe(30 + 5)
+    expect(most).toBeLessThanOrEqual(6)
+  })
+
+  it.each([500, 0])('is checked in a cart in spite of one failed read of the shelf (status %i)', async (status) => {
+    const { opId: _op, mergeIntoId: _merge, ...preview } = input()
+    failOnce('getEntity', 'before', status, ([id]) => id === 'shelf-b')
+    const checks = await service.previewAll([preview, preview, preview])
+    expect(checks.map(check => check.status)).toEqual(['fulfilled', 'fulfilled', 'fulfilled'])
+  })
+
+  it.each([404, 401, 429])('is refused in a cart at once when Homebox answers %i', async (status) => {
+    const { opId: _op, mergeIntoId: _merge, ...preview } = input()
+    let asked = 0
+    hb.setFault((method, args, when) => {
+      if (when !== 'before' || method !== 'getEntity' || args[0] !== 'shelf-b') return
+      asked++
+      throw new HomeboxError(status, 'refused')
+    })
+    expect(await service.previewAll([preview, preview])).toMatchObject([{ status: 'rejected' }, { status: 'rejected' }])
+    expect(asked).toBe(1)
   })
 
   it('is not deleted when something was put into it during the merge', async () => {

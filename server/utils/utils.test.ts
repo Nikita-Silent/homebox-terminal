@@ -88,14 +88,14 @@ describe('item index', () => {
 
   it('adds photo ids to asset lookups from the item card, only where they are missing', async () => {
     const { withPhotos } = await import('./item-index')
-    const getEntity = vi.fn(async (id: string) => id === '1' ? entity('1', 'a', { imageId: 'img', thumbnailId: 'th' }) : entity(id, 'b'))
+    const getEntity = vi.fn(async (id: string) => id === '1' ? entity('1', 'a', { imageId: 'img' }) : entity(id, 'b'))
     vi.stubGlobal('useHomebox', () => ({ getEntity }))
     const location = entity('9', 'Полка', { entityType: { id: 'l', name: 'Location', isLocation: true } })
     const withPhoto = entity('3', 'c', { imageId: 'own' })
     expect(await withPhotos([location, withPhoto])).toEqual([location, withPhoto])
     expect(getEntity).not.toHaveBeenCalled()
     expect(await withPhotos([entity('1', 'a'), entity('2', 'b')])).toEqual([
-      expect.objectContaining({ id: '1', imageId: 'img', thumbnailId: 'th' }),
+      expect.objectContaining({ id: '1', imageId: 'img' }),
       expect.not.objectContaining({ imageId: expect.anything() }),
     ])
   })

@@ -91,6 +91,11 @@ export interface TransferPreview {
   suggestedMergeIntoId: string | null
 }
 
+/** One line of a cart checked together with the others. */
+export type TransferCheck
+  = | { preview: TransferPreview, error?: undefined }
+    | { preview?: undefined, error: { code: TerminalErrorCode, message: string } }
+
 export type TransferStatus = 'pending' | 'done' | 'failed' | 'needs_attention'
 
 export interface TransferResult {

@@ -1,4 +1,4 @@
-import type { HbEntity, HbEntityList } from '../../homebox/types'
+import type { HbEntity } from '../../homebox/types'
 import type {
   Actor,
   JournalEntry,
@@ -25,6 +25,9 @@ import { HomeboxError } from '../../homebox/client'
 import { toItemDetail, toItemSummary, toLocationRef } from '../../homebox/mappers'
 import { createKeyedMutex } from './mutex'
 import { stepsFor, TransferError } from './types'
+
+/** Checks before a move only read, and a cart shares these reads between its lines. A move itself always reads anew. */
+type Reads = Pick<HomeboxPort, 'getEntity' | 'listItems' | 'getPath'>
 
 export interface TransferServiceDeps {
   homebox: HomeboxPort
@@ -53,6 +56,8 @@ const COPY_WAIT_MS = 120_000
 const STEP_TRIES = 5
 const MAX_SERVER_ERRORS = 5
 const UID_UNCHECKED = 'UID не удалось проверить, сверьте его до печати этикетки.'
+/** Measured on Homebox 0.27.1: about 8 ms per read up to six at once, 48 ms at thirty. */
+const READS_AT_ONCE = 6
 /** How long a question about an operation waits for its request to be accepted or refused. */
 const RESULT_WAIT_MS = 10_000
 
@@ -114,9 +119,9 @@ export function createTransferService(deps: TransferServiceDeps) {
   const withLocks = deps.withLocks ?? createKeyedMutex()
   const now = () => (deps.now?.() ?? new Date()).toISOString()
 
-  async function loadEntity(id: string, notFoundMessage: string) {
+  async function loadEntity(id: string, notFoundMessage: string, from: Reads = homebox) {
     try {
-      return await homebox.getEntity(id)
+      return await from.getEntity(id)
     }
     catch (error) {
       if (error instanceof HomeboxError && error.isNotFound) throw new TransferError('NOT_FOUND', notFoundMessage)
@@ -124,8 +129,8 @@ export function createTransferService(deps: TransferServiceDeps) {
     }
   }
 
-  async function loadItem(id: string) {
-    const item = await loadEntity(id, 'Оборудование не найдено в Homebox')
+  async function loadItem(id: string, from?: Reads) {
+    const item = await loadEntity(id, 'Оборудование не найдено в Homebox', from)
     if (item.entityType.isLocation) throw new TransferError('VALIDATION', 'Это локация, а не оборудование')
     refuseUnavailable(item)
     return item
@@ -145,33 +150,23 @@ export function createTransferService(deps: TransferServiceDeps) {
     if (journal.listByStatus('pending').some(record => touches(record).some(id => ids.includes(id)))) throw busy()
   }
 
-  const listAll = () => homebox.listItems({ includeArchived: true })
-
-  let listing: Promise<HbEntityList> | null = null
-  /** A cart checks all its lines at once: previews that coincide share one reading of the full list. */
-  function listAllShared() {
-    return listing ??= listAll().finally(() => {
-      listing = null
-    })
-  }
-
   /** `children` holds only locations; Items inside an Item are found by their parent in the full list. */
-  async function hasContents(entity: HbEntity, readAll = listAll) {
+  async function hasContents(entity: HbEntity, from: Reads = homebox) {
     if (entity.children?.length) return true
-    const list = await readAll()
+    const list = await from.listItems({ includeArchived: true })
     return (list.items ?? []).some(item => item.parent?.id === entity.id)
   }
 
-  async function loadLocation(id: string) {
-    const location = await loadEntity(id, 'Локация не найдена в Homebox')
+  async function loadLocation(id: string, from?: Reads) {
+    const location = await loadEntity(id, 'Локация не найдена в Homebox', from)
     if (!location.entityType.isLocation) throw new TransferError('VALIDATION', 'Выбранное место не является локацией')
     if (location.archived) throw new TransferError('NOT_FOUND', `«${location.name}» в архиве Homebox`)
     return location
   }
 
-  async function findMergeCandidates(source: HbEntity, targetId: string) {
+  async function findMergeCandidates(source: HbEntity, targetId: string, from: Reads = homebox) {
     // No `q` filter: Homebox search ignores Cyrillic. A shelf holds few Items, list them all.
-    const list = await homebox.listItems({ parentIds: [targetId], pageSize: 1000 })
+    const list = await from.listItems({ parentIds: [targetId], pageSize: 1000 })
     const hasModel = Boolean(source.modelNumber.trim())
     const ids = (list.items ?? [])
       .filter(item => item.id !== source.id && item.parent?.id === targetId && !item.archived && !item.entityType.isLocation)
@@ -181,7 +176,7 @@ export function createTransferService(deps: TransferServiceDeps) {
       .filter(item => hasModel || item.name.trim() === source.name.trim())
       .map(item => item.id)
       .slice(0, 100)
-    const full = await Promise.all(ids.map(id => homebox.getEntity(id)))
+    const full = await Promise.all(ids.map(id => from.getEntity(id)))
     return full.filter(candidate => isQuantityTracked(candidate) && isSameProduct(source, candidate))
   }
 
@@ -189,7 +184,7 @@ export function createTransferService(deps: TransferServiceDeps) {
    * Checks that apply to both preview and execution. Returns whether the whole Item moves and
    * whether it may be merged: only a quantity-tracked record that is not a container.
    */
-  async function validate(input: TransferPreviewInput, source: HbEntity, target: HbEntity, readAll = listAll) {
+  async function validate(input: TransferPreviewInput, source: HbEntity, target: HbEntity, from?: Reads) {
     if (!Number.isInteger(input.quantity) || input.quantity < 0) {
       throw new TransferError('VALIDATION', 'Количество должно быть целым положительным числом')
     }
@@ -208,7 +203,7 @@ export function createTransferService(deps: TransferServiceDeps) {
 
     const whole = input.quantity === source.quantity
     const quantityTracked = isQuantityTracked(source)
-    if (whole) return { whole, canMerge: quantityTracked && !await hasContents(source, readAll) }
+    if (whole) return { whole, canMerge: quantityTracked && !await hasContents(source, from) }
 
     if (input.quantity < 1) {
       throw new TransferError('VALIDATION', 'Количество должно быть не меньше 1')
@@ -219,7 +214,7 @@ export function createTransferService(deps: TransferServiceDeps) {
     if (!Number.isInteger(source.quantity)) {
       throw new TransferError('VALIDATION', 'В Homebox указано дробное количество; такое оборудование можно переместить только целиком')
     }
-    if (await hasContents(source, readAll)) {
+    if (await hasContents(source, from)) {
       throw new TransferError('VALIDATION', 'Внутри оборудования есть другие предметы; его можно переместить только целиком')
     }
     return { whole, canMerge: quantityTracked }
@@ -231,20 +226,21 @@ export function createTransferService(deps: TransferServiceDeps) {
     throw new TransferError('VALIDATION', `Название слишком длинное, чтобы создать новую запись (больше ${MAX_COPY_NAME_BYTES} байт, это 106 русских букв). Сократите его в Homebox или переместите всё количество.`)
   }
 
-  async function locationPath(location: HbEntity): Promise<LocationRef[]> {
-    const path = await homebox.getPath(location.id)
+  async function locationPath(location: HbEntity, from: Reads = homebox): Promise<LocationRef[]> {
+    const path = await from.getPath(location.id)
     return path.map(p => ({ id: p.id, name: p.name }))
   }
 
   /** `mergeWhole: false` — the whole quantity is not offered to be merged: that would delete the source record. */
-  async function preview(input: TransferPreviewInput, { mergeWhole = true } = {}): Promise<TransferPreview> {
+  async function preview(input: TransferPreviewInput, { mergeWhole = true, from = homebox as Reads } = {}): Promise<TransferPreview> {
     refuseBusy([input.itemId])
-    const [source, target] = await Promise.all([loadItem(input.itemId), loadLocation(input.targetLocationId)])
-    const { whole, canMerge } = await validate(input, source, target, listAllShared)
-    const candidates = canMerge && (mergeWhole || !whole) ? await findMergeCandidates(source, target.id) : []
+    const [source, target] = await Promise.all([loadItem(input.itemId, from), loadLocation(input.targetLocationId, from)])
+    const { whole, canMerge } = await validate(input, source, target, from)
+    const candidates = canMerge && (mergeWhole || !whole) ? await findMergeCandidates(source, target.id, from) : []
     if (!whole && !candidates.length) refuseLongName(source)
     const suggestedMergeIntoId = candidates.length === 1 ? candidates[0]!.id : null
-    const [itemPath, targetPath] = await Promise.all([homebox.getPath(source.id), locationPath(target)])
+    // The path of the place, not of the item: lines of a cart often come from one shelf.
+    const [itemPath, targetPath] = await Promise.all([source.parent ? from.getPath(source.parent.id) : [], locationPath(target, from)])
 
     const kind: TransferKind = suggestedMergeIntoId ? 'merge' : whole ? 'whole' : 'split'
     return {
@@ -255,6 +251,41 @@ export function createTransferService(deps: TransferServiceDeps) {
       mergeCandidates: candidates.map(toItemSummary),
       suggestedMergeIntoId,
     }
+  }
+
+  /**
+   * Reads for one check of a cart: what its lines have in common (the shelf, its items, the full list) is asked once.
+   * Homebox handles requests with a key one after another, and a burst of 30 takes it six times longer than the same 30 in small groups.
+   */
+  function sharedReads(): Reads {
+    const lanes: Promise<unknown>[] = Array.from({ length: READS_AT_ONCE }, () => Promise.resolve())
+    let turn = 0
+    const once = <A extends unknown[], R>(read: (...args: A) => Promise<R>) => {
+      const answers = new Map<string, Promise<R>>()
+      return (...args: A) => {
+        const key = JSON.stringify(args)
+        const known = answers.get(key)
+        if (known) return known
+        const lane = turn++ % READS_AT_ONCE
+        const send = () => read(...args).catch(async (error) => {
+          // One failure of a shared read would fail every line; a refusal (404, 401, 429) is an answer and stays.
+          if (!(error instanceof HomeboxError) || (error.status !== 0 && error.status < 500)) throw error
+          await new Promise(resolve => setTimeout(resolve, 100))
+          return read(...args)
+        })
+        const answer = lanes[lane]!.then(send, send)
+        lanes[lane] = answer
+        answers.set(key, answer)
+        return answer
+      }
+    }
+    return { getEntity: once(homebox.getEntity), listItems: once(homebox.listItems), getPath: once(homebox.getPath) }
+  }
+
+  /** The check of a cart: a preview of every line, over the same reads. */
+  function previewAll(inputs: TransferPreviewInput[]) {
+    const from = sharedReads()
+    return Promise.allSettled(inputs.map(input => preview(input, { from })))
   }
 
   async function plan(input: TransferInput): Promise<{ plan: TransferPlan, context: TransferContext }> {
@@ -803,5 +834,5 @@ export function createTransferService(deps: TransferServiceDeps) {
   }
   stopOverlapping()
 
-  return { preview, execute, getResult, resumePending, findMergeCandidates, listJournal, purgeJournal }
+  return { preview, previewAll, execute, getResult, resumePending, findMergeCandidates, listJournal, purgeJournal }
 }

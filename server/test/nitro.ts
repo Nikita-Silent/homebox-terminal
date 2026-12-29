@@ -88,6 +88,7 @@ const ROUTES: [method: 'get' | 'post' | 'patch' | 'use', path: string, file: () 
   ['get', '/api/locations/tree', () => import('../api/locations/tree.get')],
   ['get', '/api/locations/:id', () => import('../api/locations/[id]/index.get')],
   ['post', '/api/transfers/preview', () => import('../api/transfers/preview.post')],
+  ['post', '/api/transfers/previews', () => import('../api/transfers/previews.post')],
   ['post', '/api/transfers', () => import('../api/transfers/index.post')],
   ['get', '/api/transfers/:opId', () => import('../api/transfers/[opId].get')],
   ['get', '/api/auth/users', () => import('../api/auth/users.get')],

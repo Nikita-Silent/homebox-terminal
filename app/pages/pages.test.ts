@@ -3,7 +3,7 @@ import { getQuery, readBody } from 'h3'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises } from '@vue/test-utils'
 import { mountPage as mountSuspended, scan, settle } from '~/test/mount'
-import type { TransferInput, TransferPreview, TransferResult } from '#shared/types/terminal'
+import type { TransferInput, TransferPreview, TransferPreviewInput, TransferResult } from '#shared/types/terminal'
 import { admin, item, signInAs, staff, tree } from '~/test/fixtures'
 import CartPage from './cart.vue'
 import LoginPage from './login.vue'
@@ -100,9 +100,33 @@ describe('sign-in page', () => {
   })
 })
 
+/** The answer about `code` waits until it is released; the other codes answer at once. */
+function slowLookup(code: string, answers: Record<string, unknown>) {
+  let release = () => {}
+  const wait = new Promise<void>((resolve) => { release = resolve })
+  registerEndpoint('/api/items/lookup', async (event) => {
+    const asked = String(getQuery(event).code)
+    if (asked === code) await wait
+    return answers[asked]
+  })
+  return release
+}
+
+type Line = Partial<TransferPreview> | { error: [code: string, message: string] }
+
+/** The cart checks all its lines in one request; `answer` is asked about each. */
+function answerPreviews(answer: (move: TransferPreviewInput) => Line | Promise<Line>) {
+  registerEndpoint('/api/transfers/previews', { method: 'POST', handler: async event =>
+    Promise.all((await readBody<TransferPreviewInput[]>(event)).map(async (move) => {
+      const line = await answer(move)
+      return 'error' in line ? { error: { code: line.error[0], message: line.error[1] } } : { preview: line }
+    })),
+  })
+}
+
 describe('cart page', () => {
   const shelf2 = { id: 'shelf2', name: 'Полка 02' }
-  let previews: Record<string, Partial<TransferPreview> | { error: [number, string, string] }>
+  let previews: Record<string, Line>
   let moves: Record<string, unknown>[]
   let reject: Set<string>
 
@@ -123,15 +147,7 @@ describe('cart page', () => {
       if (code === 'SHELF2') return { items: [], location: shelf2 }
       return { items: code === 'ITEMC' ? [item('c')] : [], location: null }
     })
-    registerEndpoint('/api/transfers/preview', {
-      method: 'POST',
-      handler: async (event) => {
-        const body = await readBody(event)
-        const result = previews[body.itemId]!
-        if ('error' in result) throw createError({ statusCode: result.error[0], data: { code: result.error[1], message: result.error[2] } })
-        return result
-      },
-    })
+    answerPreviews(({ itemId }) => previews[itemId]!)
     registerEndpoint('/api/transfers', {
       method: 'POST',
       handler: async (event) => {
@@ -190,7 +206,7 @@ describe('cart page', () => {
   })
 
   it('blocks a line that cannot move and lets it be removed', async () => {
-    previews.a = { error: [422, 'VALIDATION', 'Оборудование уже находится в этой локации'] }
+    previews.a = { error: ['VALIDATION', 'Оборудование уже находится в этой локации'] }
     useCart().add(item('a'))
     useCart().add(item('b', 40))
     const page = await mountSuspended(CartPage)
@@ -444,8 +460,87 @@ describe('cart page', () => {
     })
   })
 
+  describe('when answers come out of order', () => {
+    const shelves = { SHELF1: { items: [], location: { id: 'shelf', name: 'Полка 01' } }, SHELF2: { items: [], location: shelf2 } }
+
+    it.each([
+      ['scanned after it', async () => scan('SHELF2')],
+      ['chosen by hand after it', async (page: Awaited<ReturnType<typeof mountSuspended>>) => {
+        await page.findAll('button').find((b: { text: () => string }) => b.text().includes('Склад 2Полка 02'))!.trigger('click')
+      }],
+    ])('a shelf label answered late does not replace the shelf %s', async (_, choose) => {
+      localStorage.setItem('hbt:recent-locations', JSON.stringify([{ id: 'shelf2', name: 'Полка 02', path: 'Склад 2 / Полка 02' }]))
+      const release = slowLookup('SHELF1', shelves)
+      const checked: string[] = []
+      answerPreviews((move) => {
+        checked.push(move.targetLocationId)
+        return previews[move.itemId]!
+      })
+      useCart().add(item('b', 40))
+      const page = await mountSuspended(CartPage)
+      await settle()
+      scan('SHELF1')
+      await choose(page)
+      await settle(500)
+      release()
+      await settle(500)
+      expect(checked).toEqual(['shelf2'])
+    })
+
+    it('an item scanned after a shelf does not cancel the shelf', async () => {
+      const release = slowLookup('SHELF1', { ...shelves, ITEMC: { items: [item('c')], location: null } })
+      const checked: string[] = []
+      answerPreviews((move) => {
+        checked.push(move.targetLocationId)
+        return preview(move.itemId)
+      })
+      await mountSuspended(CartPage)
+      scan('SHELF1')
+      scan('ITEMC')
+      await settle(500)
+      release()
+      await settle(500)
+      expect(checked).toEqual(['shelf'])
+    })
+
+    it('a check against the previous shelf is discarded', async () => {
+      slowLookup('', shelves)
+      let release = () => {}
+      const wait = new Promise<void>((resolve) => { release = resolve })
+      answerPreviews(async (move) => {
+        if (move.targetLocationId === 'shelf2') return previews.b!
+        await wait
+        return { error: ['VALIDATION', 'Ответ о прежней полке'] }
+      })
+      useCart().add(item('b', 40))
+      const page = await mountSuspended(CartPage)
+      scan('SHELF1')
+      await settle(500)
+      scan('SHELF2')
+      await settle(500)
+      expect(page.text()).toContain('Появится новая запись со своим UID')
+      release()
+      await settle(500)
+      expect(page.text()).not.toContain('Ответ о прежней полке')
+      expect(page.text()).toContain('Появится новая запись со своим UID')
+    })
+  })
+
+  it('shows the reason in every line when the check itself fails', async () => {
+    registerEndpoint('/api/transfers/previews', { method: 'POST', handler: () => {
+      throw createError({ statusCode: 502, data: { code: 'HOMEBOX_UNAVAILABLE', message: 'Homebox не отвечает' } })
+    } })
+    useCart().add(item('a'))
+    useCart().add(item('b', 40))
+    const page = await mountSuspended(CartPage)
+    scan('SHELF2')
+    await settle(500)
+    for (const id of ['a', 'b']) expect(page.find(`#line-${id}`).text()).toContain('Homebox не отвечает')
+    expect(moveButton(page).attributes('disabled')).toBeDefined()
+  })
+
   it('checks a line again by itself once the earlier move of the record is over', async () => {
-    previews.a = { error: [409, 'BUSY', 'Предыдущее перемещение ещё не закончено'] }
+    previews.a = { error: ['BUSY', 'Предыдущее перемещение ещё не закончено'] }
     useCart().add(item('a'))
     const page = await mountSuspended(CartPage)
     scan('SHELF2')
@@ -458,12 +553,11 @@ describe('cart page', () => {
 
   it('checks only the busy line again and keeps the choice made in another one', async () => {
     const asked: string[] = []
-    registerEndpoint('/api/transfers/preview', { method: 'POST', handler: async (event) => {
-      const { itemId } = await readBody(event)
+    answerPreviews(async ({ itemId }) => {
       asked.push(itemId)
-      if (itemId === 'a') throw createError({ statusCode: 409, data: { code: 'BUSY', message: 'Ещё не закончено' } })
+      if (itemId === 'a') return { error: ['BUSY', 'Ещё не закончено'] }
       return preview('b', { kind: 'merge', mergeCandidates: [item('x', 35, { assetId: '000-017' }), item('y', 5, { assetId: '000-028' })] })
-    } })
+    })
     useCart().add(item('a'))
     useCart().add(item('b', 40))
     const page = await mountSuspended(CartPage)
@@ -479,7 +573,7 @@ describe('cart page', () => {
   }, 10_000)
 
   it('does not discard a check of the whole cart that starts while a busy line is read again', async () => {
-    previews.a = { error: [409, 'BUSY', 'Ещё не закончено'] }
+    previews.a = { error: ['BUSY', 'Ещё не закончено'] }
     useCart().add(item('a'))
     useCart().add(item('b', 40))
     const page = await mountSuspended(CartPage)
@@ -502,13 +596,12 @@ describe('cart page', () => {
       await reading.wait
       return { ...item('a'), locationPath: [] }
     })
-    registerEndpoint('/api/transfers/preview', { method: 'POST', handler: async (event) => {
-      const { itemId } = await readBody(event)
-      if (itemId === 'a') throw createError({ statusCode: 409, data: { code: 'BUSY', message: 'Ещё не закончено' } })
+    answerPreviews(async ({ itemId }) => {
+      if (itemId === 'a') return { error: ['BUSY', 'Ещё не закончено'] }
       checks++
       await checking.wait
       return preview('b')
-    } })
+    })
     await vi.waitFor(() => expect(rereads).toBe(1), 4000)
     useCart().lines.value[1]!.quantity = 2
     await vi.waitFor(() => expect(checks).toBe(1), 2000)
@@ -520,16 +613,15 @@ describe('cart page', () => {
   }, 10_000)
 
   it('checks a line again when the item turns out to lie elsewhere', async () => {
-    const asked: string[] = []
+    const asked: (string | null)[] = []
     registerEndpoint('/api/items/a', async () => {
       await new Promise(resolve => setTimeout(resolve, 700))
       return { ...item('a', 1, { location: { id: 'room', name: 'Помещение А' } }), locationPath: [] }
     })
-    registerEndpoint('/api/transfers/preview', { method: 'POST', handler: async (event) => {
-      const { expectedLocationId } = await readBody(event)
+    answerPreviews(({ expectedLocationId }) => {
       asked.push(expectedLocationId)
       return preview('a', { kind: 'whole' })
-    } })
+    })
     useCart().add(item('a'))
     await mountSuspended(CartPage)
     scan('SHELF2')
@@ -804,6 +896,28 @@ describe('move page choices', () => {
     scan('OTHER')
     await settle()
     expect(useRouter().currentRoute.value.path).toBe('/item/other')
+  })
+
+  it.each([
+    ['a shelf', { items: [], location: { id: 'room', name: 'Комната' } }],
+    ['an item', { items: [item('other')], location: null }],
+  ])('keeps the shelf scanned last when %s scanned before it is answered later', async (_, late) => {
+    const release = slowLookup('FIRST', { FIRST: late, SHELF2: { items: [], location: { id: 'shelf2', name: 'Полка 02' } } })
+    const targets: string[] = []
+    registerEndpoint('/api/transfers/preview', { method: 'POST', handler: async (event) => {
+      targets.push((await readBody(event)).targetLocationId)
+      return { kind: 'split', quantity: 1, suggestedMergeIntoId: null, mergeCandidates: [] }
+    } })
+    await mountSuspended(MovePage, { route: `/item/${ITEM}/move` })
+    await settle()
+    const path = useRouter().currentRoute.value.path
+    scan('FIRST')
+    scan('SHELF2')
+    await settle(500)
+    release()
+    await settle(500)
+    expect(new Set(targets)).toEqual(new Set(['shelf2']))
+    expect(useRouter().currentRoute.value.path).toBe(path)
   })
 
   it('waits for the choice between several matching records, then merges into it', async () => {
