@@ -99,14 +99,18 @@ function findLocation(locationId: string): PickedLocation | null {
 /** What the employee sees must be what Homebox has now: re-read every item when the cart opens. */
 async function refreshItems(open = lines.value.filter(line => !line.sent)) {
   const vanished: CartLine[] = []
-  await Promise.all(open.map(async (line) => {
-    try {
-      const fresh = await $fetch<ItemDetail>(`/api/items/${line.item.id}`)
-      line.item = fresh
-      line.quantity = keepChosen(line.quantity, fresh.quantity)
-    }
-    catch (e) {
-      if (toApiError(e).code === 'NOT_FOUND') vanished.push(line)
+  const queue = [...open]
+  // Three at a time, two Homebox requests each: thirty at once, as HTTP/2 lets them go, take Homebox three times longer.
+  await Promise.all([1, 2, 3].map(async () => {
+    for (let line; !gone() && (line = queue.shift());) {
+      try {
+        const fresh = await $fetch<ItemDetail>(`/api/items/${line.item.id}`)
+        line.item = fresh
+        line.quantity = keepChosen(line.quantity, fresh.quantity)
+      }
+      catch (e) {
+        if (toApiError(e).code === 'NOT_FOUND') vanished.push(line)
+      }
     }
   }))
   if (vanished.length && !gone()) {

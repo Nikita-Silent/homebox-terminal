@@ -282,6 +282,23 @@ describe('cart page', () => {
     expect(moveButton(page).attributes('disabled')).toBeUndefined()
   })
 
+  it('reads every item anew when it opens, a few at a time', async () => {
+    let running = 0
+    let most = 0
+    for (let i = 0; i < 10; i++) {
+      useCart().add(item(`n${i}`, 5))
+      registerEndpoint(`/api/items/n${i}`, async () => {
+        most = Math.max(most, ++running)
+        await new Promise(resolve => setTimeout(resolve, 5))
+        running--
+        return { ...item(`n${i}`, 7), locationPath: [] }
+      })
+    }
+    await mountSuspended(CartPage)
+    await vi.waitFor(() => expect(useCart().lines.value.map(line => line.item.quantity)).toEqual(Array(10).fill(7)))
+    expect(most).toBe(3)
+  })
+
   it('takes back a removal or a clearing with «Вернуть», quantities included', async () => {
     useCart().add(item('a'))
     useCart().add(item('b', 40))
