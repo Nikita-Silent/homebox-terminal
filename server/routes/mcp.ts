@@ -37,7 +37,7 @@ function buildServer(tokenId: string) {
   server.registerTool('search_items', {
     description: 'Поиск вещей по названию, модели, серийному номеру, описанию, заметкам, тегам и полям или по UID вида 000-011. '
       + 'Отдаёт до 50 вещей; total — сколько нашёл текстовый поиск. Вещь с точно таким UID идёт первой и в total может не входить. '
-      + 'Архивных вещей и полок в ответе нет.',
+      + 'Архивных вещей и полок в ответе нет; производитель и модель здесь бывают пустыми, они есть в get_item.',
     inputSchema: z.strictObject({ query: z.string().trim().min(1).max(200) }),
     annotations,
   }, ({ query }) => answer('search_items', () => searchItems(query)))

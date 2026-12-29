@@ -21,6 +21,7 @@
 - **Журнал перемещений** для администратора: кто, что, сколько, откуда и куда.
 - **Экранная клавиатура:** системная на таком терминале не появляется, потому что USB-сканер считается подключённой
   клавиатурой.
+- **Доступ для ИИ-клиента (MCP)**, только чтение: [как включить](#доступ-ии-клиента-mcp).
 - **Статус связи с Homebox** в верхней панели: на связи, недоступен, ключ не принят, непроверенная версия.
 
 ## Как устроено
@@ -71,7 +72,7 @@ cp .env.example .env
 | `NUXT_HOMEBOX_BASE_URL` | Адрес Homebox без `/api`, например `http://homebox:7745` |
 | `NUXT_HOMEBOX_TOKEN` | API-ключ из шага 1 |
 | `NUXT_ADMIN_NAME`, `NUXT_ADMIN_PIN` | Первый администратор (PIN 6–8 цифр). Создаётся при старте, если активного администратора нет |
-| `NUXT_ALLOWED_HOSTS` | Имена и адреса, по которым открывают терминал, через запятую: `terminal.local,192.168.1.20:3000`. Защита от DNS rebinding; в продакшене задать обязательно |
+| `NUXT_ALLOWED_HOSTS` | Имена и адреса, по которым открывают терминал, через запятую: `terminal.local,192.168.1.20:3000`. Защита от DNS rebinding; в продакшене задать обязательно. Для `/mcp` пустой список значит «никому» |
 | `NUXT_JOURNAL_PATH` | Файл SQLite. В Docker уже указывает на том `/data` |
 | `NUXT_JOURNAL_RETENTION_YEARS` | Сколько лет хранить журнал, по умолчанию 5 (`0` — всегда). Незавершённые операции не удаляются |
 | `NUXT_SESSION_IDLE_MINUTES` | Автовыход после простоя, по умолчанию 15 минут |
@@ -107,6 +108,67 @@ docker compose up -d --build
 ```
 
 `homebox` бывает `ok`, `unreachable`, `unauthorized` (ключ не принят) и `not_configured`.
+
+## Доступ ИИ-клиента (MCP)
+
+Claude Code и другие MCP-клиенты могут искать вещи и смотреть полки от имени сотрудника: адрес `/mcp`, вход по токену.
+Изменить через MCP пока ничего нельзя. Пока не выпущен ни один токен, `/mcp` не пускает никого.
+Почему сделано так: [ADR 005](logic/decisions/005-mcp-access.md).
+
+### Включение
+
+`terminal.example` — замените своим именем. Команды терминала — в папке с `docker-compose.yml`.
+
+1. **Резервная копия.** Терминалом и Homebox в это время никто не пользуется.
+
+   ```sh
+   mkdir -p -m 700 ~/sklad-backup
+   docker compose exec terminal node -e 'const s=require("node:sqlite"),d=new s.DatabaseSync("/data/journal.sqlite");console.log("Незавершённых:",d.prepare("SELECT COUNT(*) AS n FROM transfers WHERE status = ?").get("pending").n);s.backup(d,"/tmp/journal.sqlite").then(()=>console.log("Копия готова"))'
+   docker compose cp terminal:/tmp/journal.sqlite ~/sklad-backup/ && chmod 600 ~/sklad-backup/journal.sqlite
+   ```
+
+   Незавершённых должно быть 0. Если нет — подождать минуту и повторить; не уходят — разобрать до обновления. Сразу
+   после этого скопировать Homebox своим обычным способом, вместе с вложениями: восстанавливать эти две копии нужно вместе.
+   Восстановление вернёт отозванные токены: до открытия доступа отозвать их снова командой `revoke`.
+2. **Обновление:** `git pull && docker compose up -d --build`, затем проверить киоск.
+3. **Имя** `terminal.example` во внутреннем DNS указывает на reverse proxy. Наружу не публиковать.
+4. **HTTPS через proxy** на порт 3000 терминала. Proxy передаёт исходный `Host`, сам ставит `X-Forwarded-Proto`, ждёт ответа не
+   меньше 120 с и не пишет в лог заголовок `Authorization`. Порт 3000 закрыть firewall для всех, кроме proxy и киоска. Порты
+   Docker обходят обычные правила `ufw`, поэтому проверить с другого компьютера.
+5. **`NUXT_ALLOWED_HOSTS`** в `.env`: новое имя **и все адреса, по которым терминал открывают сейчас**, иначе киоск
+   получит отказ. Пример: `terminal.example,192.0.2.10:3000`. Затем `docker compose up -d` и снова проверить киоск.
+6. **Проверка:** `curl -i https://terminal.example/mcp` отвечает 401. 403 — неверны `Host` или `X-Forwarded-Proto`, страница
+   терминала — старая версия.
+7. **Токен.** Выполнить на сервере, в папке с `docker-compose.yml`. Токен сразу попадает в файл: ни на
+   экране, ни в истории команд его нет.
+
+   ```sh
+   (umask 077; mkdir -p ~/.config/sklad; f=$(mktemp ~/.config/sklad/XXXXXX); docker compose exec -T terminal node mcp-token.mjs issue 'Иван Петров' 'Claude Code, ноутбук' > "$f" && mv -f "$f" ~/.config/sklad/token || rm -f "$f")
+   ```
+
+   Claude Code на другом компьютере — выполнить на нём, заменив `docker compose … 'Claude Code, ноутбук'` на
+   `ssh сервер "cd папка && docker compose … 'Claude Code, ноутбук'"`. Проверка: `wc -c < ~/.config/sklad/token` отвечает 49.
+   Без `>` команду `issue` не запускать. Если токен попал на экран — отозвать и выпустить новый.
+8. **Подключить.** В настройках Claude Code остаётся путь к файлу, а не токен. Они лежат в домашней папке, не в репозитории:
+
+   ```sh
+   claude mcp add-json --scope user sklad '{"type":"http","url":"https://terminal.example/mcp","timeout":120000,"headersHelper":"printf '\''{\"Authorization\":\"Bearer %s\"}'\'' \"$(cat ~/.config/sklad/token)\""}'
+   claude mcp list
+   ```
+
+   Должно быть `sklad … ✔ Connected`. `timeout` нужен, потому что иначе Claude Code
+   [ждёт ответа 60 с](https://code.claude.com/docs/en/mcp#time-limits-on-mcp-tool-calls).
+
+### Токены
+
+```sh
+docker compose exec terminal node mcp-token.mjs list
+docker compose exec terminal node mcp-token.mjs revoke <id>
+```
+
+Замена, раз в 90 дней: шаг 7, переподключить `sklad` в `/mcp`, найти старый в `list` и отозвать. Потерян — отозвать сразу.
+Отключение сотрудника удаляет его токены, повторное включение их не возвращает. Кто выпустил токен, терминал не
+записывает: это может любой, у кого есть доступ к Docker на сервере.
 
 ## Разработка
 
@@ -145,8 +207,10 @@ app/                 интерфейс (Nuxt 4, Vue, Tailwind, shadcn-vue)
   components/        панель, экранная клавиатура, сканер камерой, выбор полки, статус Homebox
 server/              сервер терминала (Nitro)
   api/               API для интерфейса
+  routes/mcp.ts      MCP для ИИ-клиентов
   homebox/           клиент Homebox API
   services/          перемещения (сага с журналом) и вход по PIN
+scripts/             команда токенов MCP, входит в образ
 shared/types/        типы, общие для сервера и интерфейса
 logic/               правила перемещения: сценарии на русском (Gherkin) и решения (ADR)
 e2e/                 сквозные тесты (Playwright)
