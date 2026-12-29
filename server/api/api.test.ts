@@ -184,6 +184,12 @@ describe('request guards', () => {
       }
     })
 
+    it('refuses a declared large body before any of it arrives', async () => {
+      const upload = send({ 'content-length': String(64 * 1024 + 1) })
+      upload.flushHeaders()
+      expect((await answer(upload)).status).toBe(413)
+    })
+
     it('hangs up on an endless body', async () => {
       const socket = new Promise<Socket>(resolve => server.once('connection', resolve))
       const upload = send()

@@ -176,7 +176,10 @@ export function createAuthService(options: AuthServiceOptions) {
     // Read anew: other attempts, a lock, a new PIN or a disabled employee may have come during the check. No `await` below.
     const row = requireSignInRow(userId)
 
-    if (!matches || row.pin_hash !== checkedHash) {
+    // The attempt was at the previous PIN: it does not use up the tries of the new one.
+    if (row.pin_hash !== checkedHash) throw new TransferError('WRONG_PIN', 'PIN только что сменили. Введите новый.')
+
+    if (!matches) {
       // A lock that has run out starts a fresh count.
       const attempts = (row.locked_until ? 0 : row.failed_attempts) + 1
       if (attempts >= maxAttempts) {

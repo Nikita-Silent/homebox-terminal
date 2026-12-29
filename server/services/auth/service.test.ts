@@ -188,6 +188,16 @@ describe('lockout', () => {
     await expect(auth.signIn(user.id, '4826')).rejects.toMatchObject({ code })
   })
 
+  it.each([true, false])('an attempt at the previous PIN does not use up the tries of the new one (it matched: %s)', async (matched) => {
+    const user = await auth.createUser({ name: 'Анна', pin: '4826', role: 'staff' })
+    vi.mocked(verifyPin).mockImplementationOnce(async () => {
+      await auth.updateUser(user.id, { pin: '5093' })
+      return matched
+    })
+    await expect(auth.signIn(user.id, '4826')).rejects.toThrow('PIN только что сменили')
+    await expect(auth.signIn(user.id, '0000')).rejects.toThrow('Осталось попыток: 4')
+  })
+
   it('a new PIN lifts the lock', async () => {
     const user = await auth.createUser({ name: 'Анна', pin: '4826', role: 'staff' })
     for (let i = 0; i < 5; i++) await auth.signIn(user.id, '0000').catch(() => {})

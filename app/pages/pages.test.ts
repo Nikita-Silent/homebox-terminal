@@ -687,6 +687,73 @@ describe('cart page', () => {
     expect(page.find('#line-b').text()).toContain('Появится новая запись')
   }, 10_000)
 
+  it('is not stopped by a busy line that was removed while it was read again', async () => {
+    previews.a = { error: ['BUSY', 'Ещё не закончено'] }
+    useCart().add(item('a'))
+    const page = await mountSuspended(CartPage)
+    scan('SHELF2')
+    await settle(600)
+    let finishReading = () => {}
+    const reading = new Promise<void>((resolve) => { finishReading = resolve })
+    let finishCheck = () => {}
+    const check = new Promise<void>((resolve) => { finishCheck = resolve })
+    let rereads = 0
+    let checks = 0
+    registerEndpoint('/api/items/a', async () => {
+      rereads++
+      await reading
+      return { ...item('a'), locationPath: [] }
+    })
+    answerPreviews(async () => {
+      checks++
+      await check
+      return preview('b')
+    })
+    await vi.waitFor(() => expect(rereads).toBe(1), 4000)
+    await page.find('[aria-label="Убрать «Item a» из корзины"]').trigger('click')
+    useCart().add(item('b', 40))
+    await vi.waitFor(() => expect(checks).toBe(1), 2000)
+    finishReading()
+    await settle(100)
+    finishCheck()
+    await settle(100)
+    expect(page.find('#line-b').text()).toContain('Появится новая запись')
+    expect(moveButton(page).attributes('disabled')).toBeUndefined()
+  }, 10_000)
+
+  it('sends what was confirmed, even when a line is read again during the move', async () => {
+    previews.b = preview('b', { kind: 'merge', mergeCandidates: [item('x', 35)], suggestedMergeIntoId: 'x' })
+    let finishReading = () => {}
+    const reading = new Promise<void>((resolve) => { finishReading = resolve })
+    registerEndpoint('/api/items/b', async () => {
+      await reading
+      return { ...item('b', 2.5, { location: { id: 'room', name: 'Помещение А' } }), locationPath: [] }
+    })
+    let finishFirst = () => {}
+    const first = new Promise<void>((resolve) => { finishFirst = resolve })
+    registerEndpoint('/api/transfers', { method: 'POST', handler: async (event) => {
+      const body = await readBody(event)
+      moves.push(body)
+      if (body.itemId === 'a') await first
+      throw createError({ statusCode: 409, data: { code: 'STALE', message: 'Количество изменилось' } })
+    } })
+    useCart().add(item('a'))
+    useCart().add(item('b', 40))
+    const page = await mountSuspended(CartPage)
+    scan('SHELF2')
+    await settle(500)
+    await moveButton(page).trigger('click')
+    await vi.waitFor(() => expect(moves).toHaveLength(1))
+    finishReading()
+    await vi.waitFor(() => expect(useCart().lines.value[1]!.item.quantity).toBe(2.5))
+    finishFirst()
+    await vi.waitFor(() => expect(moves).toHaveLength(2))
+    expect(moves[1]).toMatchObject({ itemId: 'b', quantity: 1, expectedQuantity: 40, expectedLocationId: item('b', 40).location!.id, targetLocationId: 'shelf2', mergeIntoId: 'x' })
+    // Refused as changed, the line stays and is checked anew.
+    await settle(500)
+    expect(useCart().lines.value.map(line => [line.item.id, line.sent])).toContainEqual(['b', undefined])
+  })
+
   it('checks a line again when the item turns out to lie elsewhere', async () => {
     const asked: (string | null)[] = []
     registerEndpoint('/api/items/a', async () => {

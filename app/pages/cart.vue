@@ -218,14 +218,14 @@ async function previewAll(open = lines.value.filter(line => !line.sent)) {
 
 /** «Подождите и повторите»: an earlier operation on the record ends by itself, and its line is checked again. */
 async function recheckBusy() {
-  const open = lines.value.filter(line => !line.sent)
-  if (moving.value || open.some(line => lineState(line.item.id).loading)) return
-  const busy = open.filter(line => lineState(line.item.id).error?.code === 'BUSY')
-  if (!busy.length) return
-  await refreshItems(busy)
+  // Asked anew after the reading: lines may have left the cart or come into it.
+  const busy = () => lines.value.filter(line => !line.sent && lineState(line.item.id).error?.code === 'BUSY')
+  const checkRuns = () => lines.value.some(line => lineState(line.item.id).loading)
+  if (moving.value || checkRuns()) return
+  await refreshItems(busy())
   // A check of the whole cart has started meanwhile and covers these lines: a new one would discard it half-way.
-  if (open.some(line => lineState(line.item.id).loading)) return
-  await previewAll(busy)
+  if (checkRuns()) return
+  await previewAll(busy())
 }
 
 const debouncedPreview = useDebounceFn(() => previewAll(), 250)
@@ -299,21 +299,26 @@ async function moveAll() {
   finished.value = []
   failures.value = []
 
-  for (const line of [...lines.value]) {
-    const s = lineState(line.item.id)
-    s.moving = true
-    s.missing = false
-    line.sent ??= {
+  // Taken before the first request: a line may still be read again meanwhile, but only what was confirmed is sent.
+  const confirmed = lines.value.map(line => ({
+    line,
+    body: line.sent ?? {
       opId: uuidV4(),
       itemId: line.item.id,
       targetLocationId: place.id,
       quantity: line.quantity,
       expectedQuantity: line.item.quantity,
       expectedLocationId: line.item.location?.id ?? null,
-      mergeIntoId: s.mergeIntoId,
-    }
+      mergeIntoId: lineState(line.item.id).mergeIntoId,
+    },
+  }))
+  for (const { line, body } of confirmed) {
+    const s = lineState(line.item.id)
+    s.moving = true
+    s.missing = false
+    line.sent = body
     try {
-      const result = await sendTransfer(line.sent)
+      const result = await sendTransfer(body)
       if (gone()) return
       settle(line, result)
     }
