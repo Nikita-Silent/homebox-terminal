@@ -40,6 +40,29 @@ describe('useCart', () => {
     expect(cart.count.value).toBe(0)
   })
 
+  it('gives back a full cart together with the sent line above the limit, and cuts only what came later', () => {
+    const cart = useCart()
+    for (let i = 0; i < CART_LIMIT; i++) cart.add(item(String(i)))
+    cart.markSent(item('sent'), { opId: 'op', itemId: 'sent', targetLocationId: 'shelf2', quantity: 1, expectedQuantity: 1, expectedLocationId: 'shelf', mergeIntoId: null })
+    const before = [...cart.lines.value]
+    cart.remove('0')
+    cart.remove('1')
+    cart.add(item('later'))
+    cart.restore(before)
+    expect(cart.lines.value.map(l => l.item.id)).toEqual(before.map(l => l.item.id))
+    expect(cart.lines.value.at(-1)!.sent?.opId).toBe('op')
+
+    cart.clear()
+    for (let i = 0; i < CART_LIMIT - 1; i++) cart.add(item(String(i)))
+    const short = [...cart.lines.value]
+    cart.remove('0')
+    cart.add(item('later'))
+    cart.add(item('last'))
+    cart.restore(short)
+    expect(cart.count.value).toBe(CART_LIMIT)
+    expect(cart.has('later')).toBe(true)
+  })
+
   it('shares one cart across components', () => {
     useCart().add(item('1'))
     expect(useCart().count.value).toBe(1)

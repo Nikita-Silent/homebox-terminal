@@ -1,6 +1,7 @@
 // In-memory Homebox used by the transfer service and API tests. Mirrors the behaviour verified
-// against Homebox 0.27.0 (see docs/homebox-api-notes.md), including that PATCH takes
-// absolute quantities and duplicate copies into the source location with a name prefix.
+// against Homebox 0.27.1 (see docs/homebox-api-notes.md), including that PATCH takes
+// absolute quantities, duplicate copies into the source location with a name prefix, and
+// an entity lists only locations as its children.
 import type { HbDuplicateOptions, HbEntity, HbEntityList, HbEntityPatch, HbPathItem, HbTreeItem } from '../../homebox/types'
 import type { HomeboxPort } from './types'
 import type { HomeboxClient } from '../../homebox/client'
@@ -19,6 +20,8 @@ export function createFakeHomebox() {
   /** `entityId/attachmentId` → file, for the photo proxy. */
   const attachments = new Map<string, { type: string, body: Uint8Array }>()
   let seq = 0
+  let copying = false
+  let collided = false
   let fault: FaultHook | null = null
   let version = 'v0.27.0'
   let access: 'ok' | 'unauthorized' | 'unreachable' = 'ok'
@@ -78,27 +81,56 @@ export function createFakeHomebox() {
     return e
   }
 
+  /** Homebox answers 500 to a name over 255 bytes and changes nothing. */
+  function checkName(name: string) {
+    if (Buffer.byteLength(name) > 255) throw new HomeboxError(500, 'Unknown Error')
+    return name
+  }
+
   function clone<T>(value: T): T {
     return structuredClone(value)
   }
 
   async function call<T>(method: Method, args: unknown[], apply: () => T): Promise<T> {
+    collided = true
     fault?.(method, args, 'before')
     const result = apply()
     fault?.(method, args, 'after')
     return clone(result)
   }
 
+  function copy(id: string, options: HbDuplicateOptions) {
+    const source = mustGet(id)
+    const copyId = `copy-${++seq}`
+    const created: HbEntity = {
+      ...clone(source),
+      id: copyId,
+      assetId: `000-${String(seq).padStart(3, '0')}`,
+      name: checkName(`${options.copyPrefix || 'Copy of '}${source.name}`),
+      fields: options.copyCustomFields ? clone(source.fields) : [],
+    }
+    entities.set(copyId, created)
+    return created
+  }
+
   const port: HomeboxPort = {
-    getEntity: id => call('getEntity', [id], () => mustGet(id)),
+    getEntity: id => call('getEntity', [id], () => {
+      const e = mustGet(id)
+      // Items inside an Item are not reported here, only locations are.
+      return { ...e, children: [...entities.values()].filter(c => c.entityType.isLocation && c.parent?.id === id) }
+    }),
 
     listItems: params => call('listItems', [params], (): HbEntityList => {
       const q = params.q?.trim()
       const items = [...entities.values()].filter(e =>
         !e.entityType.isLocation
+        && (params.includeArchived || !e.archived)
         && (!q || matches(e, q))
-        && (!params.parentIds?.length || params.parentIds.includes(e.parent?.id ?? '')))
-      return { items, page: 1, pageSize: params.pageSize ?? 50, total: items.length }
+        // An item with its own storage place is listed there and not in its parent.
+        && (!params.parentIds?.length || params.parentIds.includes(e.locationId ?? e.parent?.id ?? '')))
+      const { page = -1, pageSize = -1 } = params
+      const start = pageSize > 0 ? (Math.max(page, 1) - 1) * pageSize : 0
+      return { items: pageSize > 0 ? items.slice(start, start + pageSize) : items, page, pageSize, total: items.length }
     }),
 
     getPath: id => call('getPath', [id], () => {
@@ -116,19 +148,20 @@ export function createFakeHomebox() {
       return e
     }),
 
-    duplicateEntity: (id: string, options: HbDuplicateOptions) => call('duplicateEntity', [id, options], () => {
-      const source = mustGet(id)
-      const copyId = `copy-${++seq}`
-      const copy: HbEntity = {
-        ...clone(source),
-        id: copyId,
-        assetId: `000-${String(seq).padStart(3, '0')}`,
-        name: `${options.copyPrefix || 'Copy of '}${source.name}`,
-        fields: options.copyCustomFields ? clone(source.fields) : [],
+    duplicateEntity: async (id: string, options: HbDuplicateOptions) => {
+      // Any request at the same time can fail a copy with «database is locked» in the real Homebox.
+      if (copying) throw new HomeboxError(500, 'Unknown Error')
+      copying = true
+      collided = false
+      try {
+        await new Promise(resolve => setImmediate(resolve))
+        if (collided) throw new HomeboxError(500, 'Unknown Error')
+        return await call('duplicateEntity', [id, options], () => copy(id, options))
       }
-      entities.set(copyId, copy)
-      return copy
-    }),
+      finally {
+        copying = false
+      }
+    },
 
     deleteEntity: (id: string) => call('deleteEntity', [id], () => {
       mustGet(id)
@@ -137,7 +170,7 @@ export function createFakeHomebox() {
 
     renameEntity: (id: string, name: string) => call('renameEntity', [id, name], () => {
       const e = mustGet(id)
-      e.name = name
+      e.name = checkName(name)
       return e
     }),
   }

@@ -45,6 +45,19 @@ describe('cart storage', () => {
     expect(localStorage.getItem('hbt:cart:anna')).toBeNull()
   })
 
+  it('saves a change made right before the sign-in of another employee as the first one’s', async () => {
+    const cart = useCart()
+    await signInAs(boris)
+    cart.add(item('2'))
+    await nextTick()
+    await signInAs(anna)
+    cart.add(item('1'))
+    await signInAs(boris)
+    expect(cart.lines.value.map(l => l.item.id)).toEqual(['2'])
+    await signInAs(anna)
+    expect(cart.lines.value.map(l => l.item.id)).toEqual(['1'])
+  })
+
   it('starts empty when the saved cart is damaged', async () => {
     localStorage.setItem('hbt:cart:anna', '{oops')
     await signInAs(anna)
