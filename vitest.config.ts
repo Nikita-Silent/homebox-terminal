@@ -1,25 +1,9 @@
-import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import type { Plugin } from 'vite'
 import { defineVitestProject } from '@nuxt/test-utils/config'
 import { quickpickle } from 'quickpickle'
 import { defineConfig } from 'vitest/config'
 
 const root = fileURLToPath(new URL('.', import.meta.url))
-
-/**
- * @nuxt/test-utils 4.3 serves its app entry stub under a root-relative id (`/node_modules/…`);
- * with vite 8 relative imports from it then resolve against the filesystem root and fail.
- * Resolve them against the project root instead.
- */
-const rootRelativeImports: Plugin = {
-  name: 'test:root-relative-imports',
-  enforce: 'pre',
-  resolveId(source, importer) {
-    if (!importer?.startsWith('/node_modules/') || !source.startsWith('.')) return null
-    return resolve(root, `.${dirname(importer)}`, source)
-  },
-}
 
 export default defineConfig({
   test: {
@@ -48,7 +32,6 @@ export default defineConfig({
         },
       },
       await defineVitestProject({
-        plugins: [rootRelativeImports],
         test: {
           name: 'app',
           include: ['app/**/*.test.ts'],
