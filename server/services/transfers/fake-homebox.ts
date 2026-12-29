@@ -167,6 +167,9 @@ export function createFakeHomebox() {
     async getLocationTree() {
       return tree(null)
     },
+    async getTags() {
+      return [...new Map([...entities.values()].flatMap(e => e.tags ?? []).map(tag => [tag.id, tag])).values()]
+    },
     async getAttachment(entityId: string, attachmentId: string) {
       const file = attachments.get(`${entityId}/${attachmentId}`)
       if (!file) throw new HomeboxError(404, 'Not Found')

@@ -12,7 +12,7 @@ import type { TransferJournal, TransferRecord } from './types'
 export function createSqliteJournal(path: string): TransferJournal & { close: () => void } {
   if (path !== ':memory:') mkdirSync(dirname(path), { recursive: true })
 
-  const db = new DatabaseSync(path)
+  const db = new DatabaseSync(path, { timeout: 5000 })
   db.exec(`
     PRAGMA journal_mode = WAL;
     PRAGMA synchronous = FULL;

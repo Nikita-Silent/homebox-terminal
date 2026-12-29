@@ -5,6 +5,7 @@ import type {
   HbEntityPatch,
   HbPathItem,
   HbStatus,
+  HbTag,
   HbTreeItem,
 } from './types'
 
@@ -56,15 +57,9 @@ export function createHomeboxClient(options: HomeboxClientOptions) {
     }
 
     if (!response.ok) {
-      let message = response.statusText
-      try {
-        const data = await response.json() as { error?: string }
-        message = data.error ?? message
-      }
-      catch {
-        // Non-JSON error body; keep the status text.
-      }
-      throw new HomeboxError(response.status, message)
+      // Homebox's own error text stays here: messages reach the screen, the log and MCP clients.
+      await response.body?.cancel()
+      throw new HomeboxError(response.status, `HTTP ${response.status}`)
     }
     return response
   }
@@ -116,6 +111,10 @@ export function createHomeboxClient(options: HomeboxClientOptions) {
 
     getLocationTree() {
       return request<HbTreeItem[]>('GET', '/entities/tree')
+    },
+
+    async getTags() {
+      return await request<HbTag[] | null>('GET', '/tags') ?? []
     },
 
     /** Path from the root to the entity itself (the last element is the entity). */

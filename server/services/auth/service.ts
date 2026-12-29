@@ -72,7 +72,8 @@ export function createAuthService(options: AuthServiceOptions) {
   const now = () => clock().toISOString()
 
   if (options.path !== ':memory:') mkdirSync(dirname(options.path), { recursive: true })
-  const db = new DatabaseSync(options.path)
+  // The journal connection and mcp-token.mjs write to the same file: wait for them instead of failing.
+  const db = new DatabaseSync(options.path, { timeout: 5000 })
   db.exec(`
     PRAGMA journal_mode = WAL;
     PRAGMA foreign_keys = ON;
@@ -94,6 +95,15 @@ export function createAuthService(options: AuthServiceOptions) {
       created_at   TEXT NOT NULL,
       last_seen_at TEXT NOT NULL
     );
+    CREATE TABLE IF NOT EXISTS api_tokens (
+      id         TEXT PRIMARY KEY,
+      user_id    TEXT NOT NULL REFERENCES users (id) ON DELETE CASCADE,
+      name       TEXT NOT NULL,
+      token_hash TEXT NOT NULL UNIQUE,
+      scope      TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      expires_at TEXT NOT NULL
+    );
   `)
 
   const q = {
@@ -110,6 +120,9 @@ export function createAuthService(options: AuthServiceOptions) {
     touchSession: db.prepare('UPDATE sessions SET last_seen_at = ? WHERE token_hash = ?'),
     deleteSession: db.prepare('DELETE FROM sessions WHERE token_hash = ?'),
     deleteUserSessions: db.prepare('DELETE FROM sessions WHERE user_id = ?'),
+    apiToken: db.prepare(`SELECT t.id FROM api_tokens t JOIN users u ON u.id = t.user_id
+      WHERE t.token_hash = ? AND t.scope = 'read' AND t.expires_at > ? AND u.active = 1`),
+    deleteUserApiTokens: db.prepare('DELETE FROM api_tokens WHERE user_id = ?'),
     deleteStaleSessions: db.prepare('DELETE FROM sessions WHERE last_seen_at < ? OR created_at < ?'),
   }
 
@@ -180,6 +193,12 @@ export function createAuthService(options: AuthServiceOptions) {
     return toAccount(row)
   }
 
+  /** Id of a valid MCP token (issued by scripts/mcp-token.mjs), or `null`. An unknown scope is not valid. */
+  function authenticateApiToken(token: string): string | null {
+    const row = q.apiToken.get(hashToken(token), now()) as { id: string } | undefined
+    return row?.id ?? null
+  }
+
   function signOut(token: string | undefined) {
     if (token) q.deleteSession.run(hashToken(token))
   }
@@ -216,20 +235,30 @@ export function createAuthService(options: AuthServiceOptions) {
     }
 
     const pinHash = input.pin === undefined ? row.pin_hash : await hashPin(input.pin)
-    db.prepare(`UPDATE users SET name = ?, name_key = ?, pin_hash = ?, role = ?, active = ?,
-      failed_attempts = ?, locked_until = ?, updated_at = ? WHERE id = ?`).run(
-      name,
-      nameKey(name),
-      pinHash,
-      role,
-      active ? 1 : 0,
-      input.pin === undefined ? row.failed_attempts : 0,
-      input.pin === undefined ? row.locked_until : null,
-      now(),
-      id,
-    )
-    // A disabled employee, a new PIN or a lost admin role ends every open session of that person.
-    if (!active || input.pin !== undefined || role !== row.role) q.deleteUserSessions.run(id)
+    db.exec('BEGIN IMMEDIATE')
+    try {
+      db.prepare(`UPDATE users SET name = ?, name_key = ?, pin_hash = ?, role = ?, active = ?,
+        failed_attempts = ?, locked_until = ?, updated_at = ? WHERE id = ?`).run(
+        name,
+        nameKey(name),
+        pinHash,
+        role,
+        active ? 1 : 0,
+        input.pin === undefined ? row.failed_attempts : 0,
+        input.pin === undefined ? row.locked_until : null,
+        now(),
+        id,
+      )
+      // A disabled employee, a new PIN or a lost admin role ends every open session of that person.
+      if (!active || input.pin !== undefined || role !== row.role) q.deleteUserSessions.run(id)
+      // MCP tokens end only with the employee, and do not come back when the employee does.
+      if (!active) q.deleteUserApiTokens.run(id)
+      db.exec('COMMIT')
+    }
+    catch (error) {
+      db.exec('ROLLBACK')
+      throw error
+    }
     return toAccount(requireRow(id))
   }
 
@@ -257,6 +286,7 @@ export function createAuthService(options: AuthServiceOptions) {
     signInList,
     signIn,
     authenticate,
+    authenticateApiToken,
     signOut,
     listUsers,
     createUser,

@@ -31,7 +31,7 @@ describe('toHttpError', () => {
     expect(toHttpError(new HomeboxError(404, 'gone'))).toMatchObject({ statusCode: 404, data: { message: 'Не найдено в Homebox' } })
     expect(toHttpError(new HomeboxError(0, 'Homebox is unreachable: ECONNREFUSED 10.0.0.1'))).toMatchObject({ statusCode: 503, data: { message: expect.not.stringContaining('10.0.0.1') } })
     expect(toHttpError(new HomeboxError(500, 'sql'))).toMatchObject({ data: { code: 'HOMEBOX_UNAVAILABLE' } })
-    expect(toHttpError(new HomeboxError(422, 'quantity must be int'))).toMatchObject({ statusCode: 500, data: { message: 'Ошибка Homebox: quantity must be int' } })
+    expect(toHttpError(new HomeboxError(422, 'quantity must be int'))).toMatchObject({ statusCode: 500, data: { message: 'Homebox отклонил запрос (код 422)' } })
   })
 
   it('passes h3 errors through and hides unexpected ones', async () => {
