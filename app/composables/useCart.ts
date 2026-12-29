@@ -1,4 +1,4 @@
-import type { ItemSummary } from '#shared/types/terminal'
+import type { ItemSummary, TransferInput } from '#shared/types/terminal'
 
 export const CART_LIMIT = 30
 
@@ -6,6 +6,8 @@ export interface CartLine {
   /** Snapshot of the item as the employee last saw it; refreshed when the cart opens. */
   item: ItemSummary
   quantity: number
+  /** Sent, and the answer has not come yet. Survives a page reload, so the line is never moved twice. */
+  sent?: TransferInput
 }
 
 export type CartAddResult = 'added' | 'exists' | 'full'

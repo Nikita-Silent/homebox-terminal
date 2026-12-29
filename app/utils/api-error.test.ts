@@ -12,7 +12,7 @@ describe('toApiError', () => {
     expect(toApiError(undefined).code).toBe('NETWORK')
   })
 
-  it('hides other server errors behind a generic message', () => {
-    expect(toApiError({ statusCode: 500, data: '<html>' })).toEqual({ code: 'INTERNAL', message: 'Что-то пошло не так. Повторите попытку.' })
+  it('treats a foreign answer, like a 502 of a proxy, as no answer', () => {
+    expect(toApiError({ statusCode: 500, data: '<html>' })).toEqual({ code: 'NETWORK', message: 'Что-то пошло не так. Повторите попытку.' })
   })
 })

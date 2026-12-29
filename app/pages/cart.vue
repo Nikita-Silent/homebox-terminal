@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import type { ItemDetail, LocationNode, TransferInput, TransferPreview, TransferResult } from '#shared/types/terminal'
+import type { ItemDetail, LocationNode, TransferPreview, TransferResult } from '#shared/types/terminal'
 import type { PickedLocation } from '~/components/LocationPicker.vue'
 import type { CartLine } from '~/composables/useCart'
 import { ArrowDown, ArrowRight, Check, Pencil, RotateCcw, ScanBarcode, Search, Trash2, X } from '@lucide/vue'
@@ -12,8 +12,8 @@ interface LineState {
   mergeIntoId: string | null
   /** Several matching records at the target: the employee must choose before moving. */
   decided: boolean
-  /** Kept across retries after a lost response, so a line is never moved twice. */
-  opId: string | null
+  /** The line was sent, the answer was lost, and the server says it has no such operation. */
+  missing: boolean
   moving: boolean
 }
 
@@ -70,7 +70,7 @@ onBeforeUnmount(() => clearTimeout(undoTimer))
 const editing = ref<string | null>(null)
 
 function lineState(itemId: string): LineState {
-  state[itemId] ??= { preview: null, error: null, loading: false, mergeIntoId: null, decided: true, opId: null, moving: false }
+  state[itemId] ??= { preview: null, error: null, loading: false, mergeIntoId: null, decided: true, missing: false, moving: false }
   return state[itemId]
 }
 
@@ -90,7 +90,7 @@ function findLocation(locationId: string): PickedLocation | null {
 /** What the employee sees must be what Homebox has now: re-read every item when the cart opens. */
 async function refreshItems() {
   const gone: string[] = []
-  await Promise.all(lines.value.map(async (line) => {
+  await Promise.all(lines.value.filter(line => !line.sent).map(async (line) => {
     try {
       const fresh = await $fetch<ItemDetail>(`/api/items/${line.item.id}`)
       line.item = fresh
@@ -108,6 +108,51 @@ async function refreshItems() {
 }
 onMounted(refreshItems)
 
+// ── Lines whose answer was lost ─────────────────────────────────────────────
+
+/** Sent, and nobody knows yet whether it was done: the line must not be sent as a new operation. */
+const unsure = computed(() => lines.value.filter(line => line.sent && !lineState(line.item.id).missing))
+
+/** Takes a finished line out of the cart; a failed one stays, free to be sent anew. */
+function settle(line: CartLine, result: TransferResult) {
+  useState<TransferResult | null>(`transfer:${result.opId}`).value = result
+  if (result.status === 'failed') {
+    line.sent = undefined
+    lineState(line.item.id).error = { code: 'INTERNAL', message: result.message ?? 'Не выполнено' }
+    return
+  }
+  finished.value = [...finished.value, result]
+  forget(line.item.id)
+}
+
+let checking = false
+async function checkUnsure() {
+  if (checking || moving.value || !unsure.value.length) return
+  checking = true
+  try {
+    for (const line of unsure.value) {
+      const result = await findTransfer(line.sent!.opId)
+      notice.value = result?.status === 'failed' ? `Не перемещено: «${line.item.name}» — ${result.message}` : null
+      if (result) settle(line, result)
+      else lineState(line.item.id).missing = true
+    }
+    await refreshItems()
+    await previewAll()
+  }
+  catch {
+    // The server cannot be asked yet; the next tick tries again.
+  }
+  finally {
+    checking = false
+  }
+}
+useIntervalFn(checkUnsure, 3000)
+onMounted(() => {
+  const sent = lines.value.find(line => line.sent)?.sent
+  if (sent) target.value ??= findLocation(sent.targetLocationId)
+  checkUnsure()
+})
+
 // ── Preview of every line against the chosen place ──────────────────────────
 
 let previewSeq = 0
@@ -116,14 +161,14 @@ async function previewAll() {
   if (moving.value) return
   const seq = ++previewSeq
   const place = target.value
-  for (const line of lines.value) {
+  const open = lines.value.filter(line => !line.sent)
+  for (const line of open) {
     const s = lineState(line.item.id)
     s.preview = null
     s.error = null
-    s.opId = null
   }
   if (!place) return
-  await Promise.all(lines.value.map(async (line) => {
+  await Promise.all(open.map(async (line) => {
     const s = lineState(line.item.id)
     s.loading = true
     try {
@@ -175,12 +220,15 @@ function outcome(line: CartLine) {
 const pieces = computed(() => lines.value.reduce((sum, line) => sum + line.quantity, 0))
 const blocked = computed(() => lines.value.filter((line) => {
   const s = lineState(line.item.id)
+  if (line.sent) return !s.missing
   return s.loading || !s.preview || !s.decided || !!s.error
 }))
+/** Blocked lines the employee can do something about. */
+const toFix = computed(() => blocked.value.filter(line => !line.sent && !lineState(line.item.id).loading))
 /** «Проверьте строк: N» leads to them: each tap goes to the next line that needs a look. */
 let blockedTurn = 0
 function showBlocked() {
-  const ids = blocked.value.map(line => line.item.id)
+  const ids = toFix.value.map(line => line.item.id)
   if (!ids.length) return
   const id = ids[blockedTurn++ % ids.length]!
   flash(id)
@@ -206,14 +254,15 @@ async function moveAll() {
   moving.value = true
   notice.value = null
   const place = target.value
-  const done: TransferResult[] = []
+  finished.value = []
 
   for (const line of [...lines.value]) {
     const s = lineState(line.item.id)
     s.moving = true
-    s.opId ??= uuidV4()
-    const body: TransferInput = {
-      opId: s.opId,
+    s.missing = false
+    const repeated = !!line.sent
+    line.sent ??= {
+      opId: uuidV4(),
       itemId: line.item.id,
       targetLocationId: place.id,
       quantity: line.quantity,
@@ -222,21 +271,14 @@ async function moveAll() {
       mergeIntoId: s.mergeIntoId,
     }
     try {
-      const result = await $fetch<TransferResult>('/api/transfers', { method: 'POST', body })
-      useState<TransferResult | null>(`transfer:${result.opId}`).value = result
-      if (result.status === 'failed') {
-        s.error = { code: 'INTERNAL', message: result.message ?? 'Не выполнено' }
-        s.opId = null
-      }
-      else {
-        done.push(result)
-        forget(line.item.id)
-      }
+      settle(line, await sendTransfer(line.sent, repeated))
     }
     catch (e) {
       s.error = toApiError(e)
+      // No answer and nobody to ask: the other lines wait until the server is back.
+      if (s.error.code === 'NETWORK') break
       // A definite rejection changed nothing: a retry is a new operation.
-      if (s.error.code !== 'NETWORK') s.opId = null
+      line.sent = undefined
     }
     finally {
       s.moving = false
@@ -245,15 +287,20 @@ async function moveAll() {
 
   moving.value = false
   undo.value = null
-  finished.value = done
+  const done = finished.value
   if (done.length) remember({ id: place.id, name: place.name, path: place.path })
   if (lines.value.length) {
-    const reasons = lines.value.map(line => `«${line.item.name}» — ${lineState(line.item.id).error?.message ?? 'не выполнено'}`)
+    const total = done.length + lines.value.length
+    const reasons = lines.value.filter(line => !line.sent).map(line => `«${line.item.name}» — ${lineState(line.item.id).error?.message ?? 'не выполнено'}`)
     // What failed is re-read and re-checked, so the employee sees today's numbers before retrying.
     await refreshItems()
     await previewAll()
     const moved = done.filter(r => r.status === 'done').length
-    notice.value = `Перемещено ${moved} из ${done.length + reasons.length}. Не перемещено: ${reasons.join('; ')}`
+    notice.value = [
+      `Перемещено ${moved} из ${total}.`,
+      unsure.value.length && `Проверяется: ${unsure.value.length}.`,
+      reasons.length && `Не перемещено: ${reasons.join('; ')}`,
+    ].filter(Boolean).join(' ')
   }
 }
 
@@ -322,6 +369,7 @@ const finishedGroups = computed(() => FINISHED
         <Button
           variant="outline"
           size="touch"
+          :disabled="unsure.length > 0"
           @click="clearAll"
         >
           <Trash2 />
@@ -478,7 +526,7 @@ const finishedGroups = computed(() => FINISHED
             :class="editing === line.item.id && 'bg-ink text-paper hover:bg-ink'"
             :aria-expanded="editing === line.item.id"
             :aria-label="`Количество «${line.item.name}»: ${line.quantity} из ${line.item.quantity}. Изменить`"
-            :disabled="moving"
+            :disabled="moving || !!line.sent"
             @click="editing = editing === line.item.id ? null : line.item.id"
           >
             <span class="t-num text-4xl">{{ line.quantity }}</span>
@@ -495,7 +543,7 @@ const finishedGroups = computed(() => FINISHED
             type="button"
             class="flex w-16 shrink-0 items-center justify-center border-l-[3px] border-ink hover:bg-wash active:bg-ink active:text-paper disabled:cursor-not-allowed disabled:text-ink-soft sm:w-20"
             :aria-label="`Убрать «${line.item.name}» из корзины`"
-            :disabled="moving"
+            :disabled="moving || unsure.includes(line)"
             @click="removeLine(line)"
           >
             <X
@@ -506,7 +554,7 @@ const finishedGroups = computed(() => FINISHED
         </div>
 
         <div
-          v-if="editing === line.item.id && line.item.quantity > 1"
+          v-if="editing === line.item.id && line.item.quantity > 1 && !line.sent"
           class="rule px-4 py-3 sm:px-5"
         >
           <QuantityStepper
@@ -516,7 +564,7 @@ const finishedGroups = computed(() => FINISHED
         </div>
 
         <div
-          v-if="target"
+          v-if="target || line.sent"
           class="rule px-4 py-2 sm:px-5"
         >
           <p
@@ -529,6 +577,10 @@ const finishedGroups = computed(() => FINISHED
             />
             {{ lineState(line.item.id).moving ? 'Перемещаем…' : 'Проверяем по Homebox…' }}
           </p>
+          <StatusStrip
+            v-else-if="line.sent"
+            v-bind="unknownOutcome(line.sent.quantity, findLocation(line.sent.targetLocationId)?.name, lineState(line.item.id).missing, 'Переместить всё')"
+          />
           <StatusStrip
             v-else-if="lineState(line.item.id).error"
             kind="error"
@@ -643,13 +695,13 @@ const finishedGroups = computed(() => FINISHED
         />
       </button>
       <button
-        v-else-if="blocked.length && !moving && blocked.some(line => !lineState(line.item.id).loading)"
+        v-else-if="toFix.length && !moving"
         type="button"
         class="hatch-attention mt-1 flex min-h-16 items-center border-[3px] border-ink p-1.5 text-left text-base sm:text-lg"
         @click="showBlocked"
       >
         <span class="flex items-center gap-2 bg-paper px-2 py-1 font-semibold">
-          Проверьте строк: {{ blocked.length }} — выбор записи или ошибка. Показать
+          Проверьте строк: {{ toFix.length }} — выбор записи или ошибка. Показать
           <ArrowDown
             class="size-5 shrink-0"
             :stroke-width="3"
@@ -664,12 +716,12 @@ const finishedGroups = computed(() => FINISHED
           @click="moveAll"
         >
           <OrbLoader
-            v-if="moving"
+            v-if="moving || unsure.length"
             :size="28"
             label="Загрузка"
           />
           <Check v-else />
-          {{ moving ? 'Перемещаем…' : 'Переместить всё' }}
+          {{ moving ? 'Перемещаем…' : unsure.length ? 'Проверяем…' : 'Переместить всё' }}
         </Button>
       </template>
     </ConfirmBar>

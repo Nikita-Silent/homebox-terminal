@@ -112,7 +112,7 @@ When('{string} {int} раз вводит неверный PIN', async (state, na
   for (let i = 0; i < times; i++) await signIn(s, name, 'неверный')
 })
 
-When('прошло {int} минут/минуты/минута', (state, minutes: number) => {
+When('прошло/прошла {int} минут/минуты/минута', (state, minutes: number) => {
   const s = a(state)
   s.now = new Date(s.now.getTime() + minutes * 60_000)
 })

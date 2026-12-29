@@ -3,7 +3,7 @@ import { getQuery, readBody } from 'h3'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises } from '@vue/test-utils'
 import { mountPage as mountSuspended, scan, settle } from '~/test/mount'
-import type { TransferPreview, TransferResult } from '#shared/types/terminal'
+import type { TransferInput, TransferPreview, TransferResult } from '#shared/types/terminal'
 import { item, signInAs, staff, tree } from '~/test/fixtures'
 import CartPage from './cart.vue'
 import LoginPage from './login.vue'
@@ -281,7 +281,115 @@ describe('cart page', () => {
     expect(page.find('section[aria-label="Перемещено"]').text()).not.toContain('Item b')
     expect(page.find('section[aria-label="Нужна проверка"]').text()).toContain('Item b')
   })
+
+  describe('after a lost answer', () => {
+    let server: ReturnType<typeof losingServer>
+    const line = () => useCart().lines.value[0]
+    async function openWithClips() {
+      const page = await mountSuspended(CartPage)
+      scan('SHELF2')
+      await settle(500)
+      return page
+    }
+    beforeEach(() => {
+      server = losingServer()
+      useCart().add(item('b', 40))
+    })
+
+    it('finds the move that was made and does not send it again', async () => {
+      const page = await openWithClips()
+      server.loseAnswers = 1
+      await moveButton(page).trigger('click')
+      await settle()
+      expect(page.text()).toContain('Перемещено: 1')
+      expect(useCart().count.value).toBe(0)
+      expect(server.posts).toHaveLength(1)
+    })
+
+    it('says that it is checking, does not let the line be sent again, and finishes by itself', async () => {
+      const page = await openWithClips()
+      server.loseAnswers = 1
+      server.down = true
+      await moveButton(page).trigger('click')
+      await settle()
+      expect(page.text()).toContain('Проверяем, выполнено ли')
+      expect(page.text()).toContain('1 шт. → «Полка 02»')
+      expect(page.text()).toContain('Перемещено 0 из 1. Проверяется: 1.')
+      const button = page.findAll('button').find(b => b.text().includes('Проверяем…'))!
+      expect(button.attributes('disabled')).toBeDefined()
+      await button.trigger('click')
+      expect(page.find('[aria-label^="Убрать"]').attributes('disabled')).toBeDefined()
+      server.down = false
+      await settle(3200)
+      expect(page.text()).toContain('Перемещено: 1')
+      expect(server.posts).toHaveLength(1)
+    }, 10_000)
+
+    it('repeats a move the server never got as the same operation', async () => {
+      const page = await openWithClips()
+      server.dropRequests = 1
+      server.down = true
+      await moveButton(page).trigger('click')
+      await settle()
+      server.down = false
+      await settle(3200)
+      expect(page.text()).toContain('Сервер не принял перемещение')
+      await moveButton(page).trigger('click')
+      await settle()
+      expect(page.text()).toContain('Перемещено: 1')
+      expect(server.posts).toHaveLength(2)
+      expect(server.posts[1]).toEqual(server.posts[0])
+    }, 10_000)
+
+    it('still knows about the move after the page was reloaded', async () => {
+      const body = { opId: 'before-reload', itemId: 'b', targetLocationId: 'shelf2', quantity: 1, expectedQuantity: 40, expectedLocationId: 'shelf', mergeIntoId: null }
+      line()!.sent = body
+      server.accept(body)
+      const page = await mountSuspended(CartPage)
+      await settle()
+      expect(page.text()).toContain('Перемещено: 1')
+      expect(useCart().count.value).toBe(0)
+      expect(server.posts).toHaveLength(0)
+    })
+  })
 })
+
+/** The terminal server behind a bad connection: it does the work, but its answers may not arrive. */
+function losingServer() {
+  const operations = new Map<string, TransferResult>()
+  /** Endpoints match by the exact address, so every operation gets its own. */
+  const answerAbout = (opId: string) => registerEndpoint(`/api/transfers/${opId}`, () => {
+    if (server.down) throw createError({ statusCode: 502 })
+    const result = operations.get(opId)
+    if (!result) throw createError({ statusCode: 404, data: { code: 'NOT_FOUND', message: 'Операция не найдена' } })
+    return result
+  })
+  const server = {
+    /** The next answers to a transfer are lost after it was made. */
+    loseAnswers: 0,
+    /** The next transfers do not reach the server at all. */
+    dropRequests: 0,
+    /** Questions about operations get no answer either. */
+    down: false,
+    posts: [] as TransferInput[],
+    accept(body: TransferInput) {
+      const result = { opId: body.opId, status: 'done', kind: 'split', quantity: body.quantity, source: { id: body.itemId, name: `Item ${body.itemId}` }, target: { location: { id: 'shelf2', name: 'Полка 02' }, assetId: '' }, sourceRemoved: false, actor: staff, createdAt: '', message: null } as unknown as TransferResult
+      operations.set(body.opId, result)
+      answerAbout(body.opId)
+      return result
+    },
+  }
+  registerEndpoint('/api/transfers', { method: 'POST', handler: async (event) => {
+    const body = await readBody(event) as TransferInput
+    server.posts.push(body)
+    answerAbout(body.opId)
+    if (server.dropRequests-- > 0) throw createError({ statusCode: 502 })
+    const result = operations.get(body.opId) ?? server.accept(body)
+    if (server.loseAnswers-- > 0) throw createError({ statusCode: 502 })
+    return result
+  } })
+  return server
+}
 
 describe('move page', () => {
   let posted: Record<string, unknown>[]
@@ -317,6 +425,42 @@ describe('move page', () => {
     // A definite rejection changed nothing, so the retry must not reuse the operation id.
     expect(posted[1]!.opId).not.toBe(posted[0]!.opId)
   })
+
+  const button = (page: Awaited<ReturnType<typeof mountSuspended>>, text: string) => page.findAll('button').find((b: { text: () => string }) => b.text().includes(text))!
+  async function openMove() {
+    const page = await mountSuspended(MovePage, { route: '/item/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/move?to=shelf2' })
+    await settle(500)
+    return page
+  }
+
+  it('shows the result of a move whose answer was lost', async () => {
+    const server = losingServer()
+    server.loseAnswers = 1
+    const page = await openMove()
+    await button(page, 'Подтвердить').trigger('click')
+    await settle()
+    expect(useRouter().currentRoute.value.path).toBe(`/result/${server.posts[0]!.opId}`)
+    expect(server.posts).toHaveLength(1)
+  })
+
+  it('checks a lost move by itself and repeats only what the server never got, as the same operation', async () => {
+    const server = losingServer()
+    server.dropRequests = 1
+    server.down = true
+    const page = await openMove()
+    await button(page, 'Подтвердить').trigger('click')
+    await settle()
+    expect(page.text()).toContain('Проверяем, выполнено ли')
+    expect(button(page, 'Проверяем…').attributes('disabled')).toBeDefined()
+    expect(page.find('section[aria-labelledby="where-heading"]').attributes('inert')).toBeDefined()
+    server.down = false
+    await settle(3200)
+    await button(page, 'Повторить').trigger('click')
+    await settle()
+    expect(server.posts).toHaveLength(2)
+    expect(server.posts[1]).toEqual(server.posts[0])
+    expect(useRouter().currentRoute.value.path).toBe(`/result/${server.posts[0]!.opId}`)
+  }, 10_000)
 })
 
 describe('move page choices', () => {

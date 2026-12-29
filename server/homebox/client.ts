@@ -71,10 +71,16 @@ export function createHomeboxClient(options: HomeboxClientOptions) {
 
   async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
     const response = await send(method, path, body)
-    return await response.json() as T
+    try {
+      return await response.json() as T
+    }
+    catch (error) {
+      // Homebox answered but the body was cut off: like a lost answer, the write may have been applied.
+      throw new HomeboxError(0, `Homebox answer was cut off: ${(error as Error).message}`)
+    }
   }
 
-  function query(params: Record<string, string | number | string[] | undefined>) {
+  function query(params: Record<string, string | number | boolean | string[] | undefined>) {
     const search = new URLSearchParams()
     for (const [key, value] of Object.entries(params)) {
       if (value === undefined) continue
@@ -103,8 +109,9 @@ export function createHomeboxClient(options: HomeboxClientOptions) {
     /**
      * Lists non-location entities. `parentIds` is not recursive. `q` matches name, model and serial
      * number; from 0.27.0 also notes, tags and custom fields, and `#000-011` matches the asset id.
+     * Without `page` and `pageSize` the answer is not paged.
      */
-    listItems(params: { q?: string, parentIds?: string[], page?: number, pageSize?: number }) {
+    listItems(params: { q?: string, parentIds?: string[], includeArchived?: boolean, page?: number, pageSize?: number }) {
       return request<HbEntityList>('GET', `/entities${query(params)}`)
     },
 

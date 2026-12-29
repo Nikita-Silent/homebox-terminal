@@ -39,6 +39,19 @@ export function copyMarker(opId: string) {
   return `[hbt:${opId}] `
 }
 
+/** A record that an unfinished split has created and not yet renamed. */
+const MARKED = /^\[hbt:[\da-f-]{36}\] /i
+
+/** Homebox keeps 255 bytes of a name, and the copy is created with the marker in front of it. */
+const MAX_COPY_NAME_BYTES = 212
+const fitsCopy = (name: string) => Buffer.byteLength(name) <= MAX_COPY_NAME_BYTES
+
+/** A copy whose answer was lost may still be on its way: it is not created again before this. */
+const COPY_WAIT_MS = 120_000
+/** Homebox answers 500 («database is locked») when requests coincide; a moment later the step goes through. */
+const STEP_TRIES = 5
+const MAX_SERVER_ERRORS = 5
+
 /**
  * Records with quantity 1 are individually tracked units with their own history and are never
  * merged, neither as source nor as target. Only quantity-tracked records (> 1) are combined.
@@ -63,8 +76,15 @@ function normalize(text: string) {
 /** Raised inside the saga when it cannot safely decide how to continue. */
 class NeedsAttention extends Error {}
 
+/** Raised when it turns out that nothing was changed and nothing can be. */
+class Impossible extends Error {}
+
 function isTransient(error: unknown) {
   return error instanceof HomeboxError && (error.status === 0 || error.status === 429 || error.status >= 500)
+}
+
+function isServerError(error: unknown) {
+  return error instanceof HomeboxError && error.status === 500
 }
 
 function sameRequest(a: TransferInput, b: TransferInput) {
@@ -78,6 +98,11 @@ function sameRequest(a: TransferInput, b: TransferInput) {
 
 function lockKeys(input: TransferInput) {
   return input.mergeIntoId ? [input.itemId, input.mergeIntoId] : [input.itemId]
+}
+
+/** Every record an operation changes. */
+function touches(record: TransferRecord) {
+  return record.copyId ? [...lockKeys(record.input), record.copyId] : lockKeys(record.input)
 }
 
 export function createTransferService(deps: TransferServiceDeps) {
@@ -98,7 +123,29 @@ export function createTransferService(deps: TransferServiceDeps) {
   async function loadItem(id: string) {
     const item = await loadEntity(id, 'Оборудование не найдено в Homebox')
     if (item.entityType.isLocation) throw new TransferError('VALIDATION', 'Это локация, а не оборудование')
+    refuseUnavailable(item)
     return item
+  }
+
+  function refuseUnavailable(item: HbEntity) {
+    if (item.archived) throw new TransferError('NOT_FOUND', `«${item.name}» в архиве Homebox`)
+    if (MARKED.test(item.name)) throw busy()
+  }
+
+  function busy() {
+    return new TransferError('BUSY', 'Предыдущее перемещение этой записи ещё не закончено. Подождите и повторите; если долго — позовите администратора.')
+  }
+
+  /** An unfinished operation still has to change its records: a new one on top would spoil the count. */
+  function refuseBusy(ids: string[]) {
+    if (journal.listByStatus('pending').some(record => touches(record).some(id => ids.includes(id)))) throw busy()
+  }
+
+  /** `children` holds only locations; Items inside an Item are found by their parent in the full list. */
+  async function hasContents(entity: HbEntity) {
+    if (entity.children?.length) return true
+    const list = await homebox.listItems({ includeArchived: true })
+    return (list.items ?? []).some(item => item.parent?.id === entity.id)
   }
 
   async function loadLocation(id: string) {
@@ -122,13 +169,11 @@ export function createTransferService(deps: TransferServiceDeps) {
     return full.filter(candidate => isQuantityTracked(candidate) && isSameProduct(source, candidate))
   }
 
-  /** Whether the source may be merged at all: quantity-tracked and not a container. */
-  function canMergeSource(source: HbEntity) {
-    return isQuantityTracked(source) && !source.children?.length
-  }
-
-  /** Checks that apply to both preview and execution. Returns whether the whole Item moves. */
-  function validate(input: TransferPreviewInput, source: HbEntity, target: HbEntity) {
+  /**
+   * Checks that apply to both preview and execution. Returns whether the whole Item moves and
+   * whether it may be merged: only a quantity-tracked record that is not a container.
+   */
+  async function validate(input: TransferPreviewInput, source: HbEntity, target: HbEntity) {
     if (!Number.isInteger(input.quantity) || input.quantity < 0) {
       throw new TransferError('VALIDATION', 'Количество должно быть целым положительным числом')
     }
@@ -146,7 +191,8 @@ export function createTransferService(deps: TransferServiceDeps) {
     }
 
     const whole = input.quantity === source.quantity
-    if (whole) return true
+    const quantityTracked = isQuantityTracked(source)
+    if (whole) return { whole, canMerge: quantityTracked && !await hasContents(source) }
 
     if (input.quantity < 1) {
       throw new TransferError('VALIDATION', 'Количество должно быть не меньше 1')
@@ -157,10 +203,16 @@ export function createTransferService(deps: TransferServiceDeps) {
     if (!Number.isInteger(source.quantity)) {
       throw new TransferError('VALIDATION', 'В Homebox указано дробное количество; такое оборудование можно переместить только целиком')
     }
-    if (source.children?.length) {
+    if (await hasContents(source)) {
       throw new TransferError('VALIDATION', 'Внутри оборудования есть другие предметы; его можно переместить только целиком')
     }
-    return false
+    return { whole, canMerge: quantityTracked }
+  }
+
+  /** A split creates a copy, and Homebox refuses one with a longer name. */
+  function refuseLongName(source: HbEntity) {
+    if (fitsCopy(source.name)) return
+    throw new TransferError('VALIDATION', `Название слишком длинное, чтобы создать новую запись (больше ${MAX_COPY_NAME_BYTES} байт, это 106 русских букв). Сократите его в Homebox или переместите всё количество.`)
   }
 
   async function locationPath(location: HbEntity): Promise<LocationRef[]> {
@@ -169,9 +221,11 @@ export function createTransferService(deps: TransferServiceDeps) {
   }
 
   async function preview(input: TransferPreviewInput): Promise<TransferPreview> {
+    refuseBusy([input.itemId])
     const [source, target] = await Promise.all([loadItem(input.itemId), loadLocation(input.targetLocationId)])
-    const whole = validate(input, source, target)
-    const candidates = canMergeSource(source) ? await findMergeCandidates(source, target.id) : []
+    const { whole, canMerge } = await validate(input, source, target)
+    const candidates = canMerge ? await findMergeCandidates(source, target.id) : []
+    if (!whole && !candidates.length) refuseLongName(source)
     const suggestedMergeIntoId = candidates.length === 1 ? candidates[0]!.id : null
     const [itemPath, targetPath] = await Promise.all([homebox.getPath(source.id), locationPath(target)])
 
@@ -188,7 +242,7 @@ export function createTransferService(deps: TransferServiceDeps) {
 
   async function plan(input: TransferInput): Promise<{ plan: TransferPlan, context: TransferContext }> {
     const [source, target] = await Promise.all([loadItem(input.itemId), loadLocation(input.targetLocationId)])
-    const whole = validate(input, source, target)
+    const { whole, canMerge } = await validate(input, source, target)
     const base = { itemId: source.id, targetLocationId: target.id, quantity: input.quantity }
     const [itemPath, targetPath] = await Promise.all([homebox.getPath(source.id), locationPath(target)])
     const context: TransferContext = {
@@ -203,15 +257,19 @@ export function createTransferService(deps: TransferServiceDeps) {
       mergeIntoQuantity: null,
     }
 
-    if (!input.mergeIntoId) return { plan: { kind: whole ? 'whole' : 'split', ...base }, context }
+    if (!input.mergeIntoId) {
+      if (!whole) refuseLongName(source)
+      return { plan: { kind: whole ? 'whole' : 'split', ...base }, context }
+    }
 
-    if (!canMergeSource(source)) {
+    if (!canMerge) {
       throw new TransferError('VALIDATION', 'Поштучную запись (1 шт.) и предмет с вложениями объединять нельзя')
     }
     const mergeInto = await loadEntity(input.mergeIntoId, 'Запись для объединения не найдена в Homebox')
     if (mergeInto.id === source.id || mergeInto.entityType.isLocation || mergeInto.parent?.id !== target.id) {
       throw new TransferError('STALE', 'Запись для объединения больше не находится в целевой локации. Повторите выбор.')
     }
+    refuseUnavailable(mergeInto)
     if (!isSameProduct(source, mergeInto)) {
       throw new TransferError('VALIDATION', 'Запись для объединения — другой товар')
     }
@@ -299,14 +357,15 @@ export function createTransferService(deps: TransferServiceDeps) {
         throw new NeedsAttention(`Исходную запись «${context.itemName}» изменили во время операции. Проверьте её в Homebox.`)
       }
     }
-    else {
-      if (!current) throw new NeedsAttention(`Исходную запись «${context.itemName}» удалили во время операции`)
-      if (current.parent?.id !== context.sourceLocation?.id) {
-        throw new NeedsAttention(`Исходную запись «${current.name}» переместили во время операции`)
-      }
-      if (current.children?.length) {
-        throw new NeedsAttention(`В «${current.name}» появились вложенные предметы; запись не удалена`)
-      }
+    // Checked before a repeated request too: meanwhile a person may have moved the record or put something into it.
+    if (!current) throw new NeedsAttention(`Исходную запись «${context.itemName}» удалили во время операции`)
+    if (current.parent?.id !== context.sourceLocation?.id) {
+      throw new NeedsAttention(`Исходную запись «${current.name}» переместили во время операции`)
+    }
+    if (await hasContents(current)) {
+      throw new NeedsAttention(`В «${current.name}» появились вложенные предметы; запись не удалена`)
+    }
+    if (state.status !== 'sent') {
       const after = current.quantity - plan.quantity
       if (after < 0) {
         throw new NeedsAttention(`У «${current.name}» осталось ${current.quantity} шт. — недостаточно для перемещения`)
@@ -318,6 +377,19 @@ export function createTransferService(deps: TransferServiceDeps) {
     if (after === 0) await homebox.deleteEntity(plan.itemId)
     else await homebox.patchEntity({ id: plan.itemId, quantity: after })
     setStep(record, 'removeSource', { ...record.steps.removeSource!, status: 'done' })
+  }
+
+  /**
+   * Whether a move with a lost answer was applied. Still at the source — it has to be repeated;
+   * anywhere else a person has moved the record since, and it must not be taken from there.
+   */
+  async function alreadyAtTarget(record: TransferRecord, entityId: string, quantity?: number) {
+    const { plan, context } = record
+    const current = await homebox.getEntity(entityId)
+    const at = current.parent?.id ?? null
+    if (at === plan.targetLocationId && (quantity === undefined || current.quantity === quantity)) return true
+    if (at === (context.sourceLocation?.id ?? null)) return false
+    throw new NeedsAttention(`«${context.itemName}» изменили во время операции: запись сейчас в «${current.parent?.name ?? 'без места'}», ${current.quantity} шт.`)
   }
 
   async function findCopy(record: TransferRecord) {
@@ -332,6 +404,10 @@ export function createTransferService(deps: TransferServiceDeps) {
 
     switch (step) {
       case 'move': {
+        if (state.status === 'sent' && await alreadyAtTarget(record, plan.itemId)) {
+          setStep(record, step, { status: 'done' })
+          return
+        }
         setStep(record, step, { status: 'sent' })
         await homebox.patchEntity({ id: plan.itemId, parentId: plan.targetLocationId })
         setStep(record, step, { status: 'done' })
@@ -348,14 +424,35 @@ export function createTransferService(deps: TransferServiceDeps) {
             setStep(record, step, { status: 'done' })
             return
           }
+          if (!fitsCopy(record.context.itemName)) {
+            throw new Impossible('Название слишком длинное, чтобы создать новую запись. Данные не изменены.')
+          }
+          if (!state.answered) {
+            // Not found is not yet «not created»: Homebox may still be working on the lost request.
+            const sentAt = state.sentAt ?? now()
+            if (!state.sentAt) setStep(record, step, { ...state, sentAt })
+            if (Date.parse(now()) - Date.parse(sentAt) < COPY_WAIT_MS) {
+              throw new HomeboxError(0, 'the outcome of the copy request is not known yet')
+            }
+          }
         }
-        setStep(record, step, { status: 'sent' })
-        const copy = await homebox.duplicateEntity(plan.itemId, {
-          copyAttachments: true,
-          copyCustomFields: true,
-          copyMaintenance: true,
-          copyPrefix: copyMarker(record.opId),
-        })
+        let copy: HbEntity
+        try {
+          // One at a time: Homebox gives simultaneous copies the same UID.
+          copy = await withLocks(['create'], () => {
+            setStep(record, step, { status: 'sent', sentAt: now() })
+            return homebox.duplicateEntity(plan.itemId, {
+              copyAttachments: true,
+              copyCustomFields: true,
+              copyMaintenance: true,
+              copyPrefix: copyMarker(record.opId),
+            })
+          })
+        }
+        catch (error) {
+          if (isServerError(error)) setStep(record, step, { ...record.steps[step]!, answered: true })
+          throw error
+        }
         record.copyId = copy.id
         record.copyAssetId = copy.assetId
         setStep(record, step, { status: 'done' })
@@ -363,7 +460,10 @@ export function createTransferService(deps: TransferServiceDeps) {
       }
 
       case 'placeCopy': {
-        // Absolute values: repeating this request is harmless.
+        if (state.status === 'sent' && await alreadyAtTarget(record, record.copyId!, plan.quantity)) {
+          setStep(record, step, { status: 'done' })
+          return
+        }
         setStep(record, step, { status: 'sent' })
         await homebox.patchEntity({ id: record.copyId!, parentId: plan.targetLocationId, quantity: plan.quantity })
         setStep(record, step, { status: 'done' })
@@ -456,12 +556,25 @@ export function createTransferService(deps: TransferServiceDeps) {
   }
 
   /** Drives the saga forward from wherever it stopped. Caller must hold the locks. */
-  async function run(record: TransferRecord): Promise<TransferResult> {
+  async function run(record: TransferRecord, background = false): Promise<TransferResult> {
     record.attempts += 1
+    // A request from an earlier attempt whose outcome is still unknown.
+    let inDoubt = Object.values(record.steps).some(step => step.status === 'sent')
     try {
       for (const step of stepsFor(record.plan)) {
         if (record.steps[step]?.status === 'done') continue
-        await runStep(record, step)
+        for (let tries = 1; ; tries++) {
+          try {
+            await runStep(record, step)
+            break
+          }
+          catch (error) {
+            if (!isServerError(error) || tries === STEP_TRIES) throw error
+            // Repeating a step first compares it with Homebox, exactly as after a restart.
+            inDoubt = true
+            await new Promise(resolve => setTimeout(resolve, tries * 100))
+          }
+        }
       }
       record.status = 'done'
       record.message = null
@@ -471,9 +584,15 @@ export function createTransferService(deps: TransferServiceDeps) {
       const untouched = steps.every(step => step.status === 'pending')
       // A non-transient HTTP error is a definite answer: the last `sent` write was rejected, not applied.
       const rejected = error instanceof HomeboxError && !isTransient(error)
-        && steps.every(step => step.status !== 'done')
+        && !inDoubt && steps.every(step => step.status !== 'done')
+      const status = error instanceof HomeboxError ? error.status : null
+      if (background) record.serverErrors = isServerError(error) ? (record.serverErrors ?? 0) + 1 : 0
 
-      if (error instanceof NeedsAttention) {
+      if (error instanceof Impossible) {
+        record.status = 'failed'
+        record.message = error.message
+      }
+      else if (error instanceof NeedsAttention) {
         record.status = 'needs_attention'
         record.message = error.message
       }
@@ -483,7 +602,11 @@ export function createTransferService(deps: TransferServiceDeps) {
           ? 'Homebox недоступен. Данные не изменены, повторите попытку.'
           : `Homebox отклонил операцию, данные не изменены: ${(error as Error).message}`
       }
-      else if (isTransient(error)) {
+      else if (status === 401 || status === 403) {
+        record.status = 'pending'
+        record.message = 'Homebox отклонил ключ доступа посреди операции. Она завершится сама, когда ключ исправят; повторять её не нужно.'
+      }
+      else if (isTransient(error) && (record.serverErrors ?? 0) < MAX_SERVER_ERRORS) {
         // A write may have reached Homebox: only finishing the saga keeps the data consistent.
         record.status = 'pending'
         record.message = 'Связь с Homebox прервалась. Операция будет завершена автоматически, повторять её не нужно.'
@@ -502,7 +625,7 @@ export function createTransferService(deps: TransferServiceDeps) {
     return withLocks([`op:${input.opId}`], async () => {
       const existing = journal.get(input.opId)
       if (existing) {
-        if (!sameRequest(existing.input, input)) {
+        if (!sameRequest(existing.input, input) || existing.actor?.id !== actor.id) {
           throw new TransferError('OP_CONFLICT', 'Идентификатор операции уже использован для другого перемещения')
         }
         if (existing.status !== 'pending') return existing.result ?? toResult(existing)
@@ -510,6 +633,7 @@ export function createTransferService(deps: TransferServiceDeps) {
       }
 
       return withLocks(lockKeys(input), async () => {
+        refuseBusy(lockKeys(input))
         // Fresh reads under the item lock: the expected-quantity check is meaningful here.
         const { plan: accepted, context } = await plan(input)
         const timestamp = now()
@@ -550,7 +674,7 @@ export function createTransferService(deps: TransferServiceDeps) {
       results.push(await withLocks([`op:${pending.opId}`], async () => {
         const record = journal.get(pending.opId)!
         if (record.status !== 'pending') return record.result ?? toResult(record)
-        return withLocks(lockKeys(record.input), () => run(record))
+        return withLocks(lockKeys(record.input), () => run(record, true))
       }))
     }
     return results
@@ -602,6 +726,24 @@ export function createTransferService(deps: TransferServiceDeps) {
     before.setUTCFullYear(before.getUTCFullYear() - years)
     return journal.deleteBefore(before.toISOString())
   }
+
+  /**
+   * Versions before BUSY could leave several unfinished operations on one record. Finishing them one
+   * by one spoils the count, so a person has to look. Runs before anything else can touch them.
+   */
+  function stopOverlapping() {
+    const pending = journal.listByStatus('pending')
+    const users = new Map<string, number>()
+    for (const id of pending.flatMap(touches)) users.set(id, (users.get(id) ?? 0) + 1)
+    for (const record of pending) {
+      if (!touches(record).some(id => users.get(id)! > 1)) continue
+      record.status = 'needs_attention'
+      record.message = `Несколько незавершённых перемещений одной записи «${record.context.itemName}». Проверьте количество на обеих полках в Homebox.`
+      record.result = toResult(record)
+      save(record)
+    }
+  }
+  stopOverlapping()
 
   return { preview, execute, getResult, resumePending, findMergeCandidates, listJournal, purgeJournal }
 }

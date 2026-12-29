@@ -312,6 +312,16 @@ describe('transfers', () => {
     expect(again.body).toMatchObject({ opId, status: 'done', actor: { name: 'Иван' } })
   })
 
+  it('shows an operation to its author and to the admin only', async () => {
+    await s.request('POST', '/api/transfers', { cookie: admin, body: { ...body(s), opId, mergeIntoId: null } })
+    expect((await s.request('GET', `/api/transfers/${opId}`, { cookie: admin })).status).toBe(200)
+    expect(await s.request('GET', `/api/transfers/${opId}`, { cookie: staff })).toMatchObject({ status: 404, code: 'NOT_FOUND' })
+    const mine = opId.replaceAll('0a', '0b')
+    await s.request('POST', '/api/transfers', { cookie: staff, body: { ...body(s, { itemId: s.ids.clips, expectedQuantity: 1 }), opId: mine, mergeIntoId: null } })
+    expect((await s.request('GET', `/api/transfers/${mine}`, { cookie: staff })).status).toBe(200)
+    expect((await s.request('GET', `/api/transfers/${mine}`, { cookie: admin })).status).toBe(200)
+  })
+
   it('refreshes the search index after a move', async () => {
     const before = await s.request('GET', '/api/items', { cookie: staff, query: { q: 'кроко' } })
     expect(before.body.items[0].location.id).toBe(s.ids.shelf1)

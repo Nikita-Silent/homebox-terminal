@@ -24,8 +24,10 @@ const previewLoading = ref(false)
 const submitting = ref(false)
 const submitError = ref<ApiError | null>(null)
 const notice = ref<string | null>(null)
-/** Kept across retries of the same confirmation, so a lost response never moves things twice. */
-let opId: string | null = null
+/** Sent, and the answer has not come yet: until it is known, this very request is the only one to repeat. */
+const sent = ref<TransferInput | null>(null)
+/** The answer was lost and the server says it has no such operation. */
+const missing = ref(false)
 
 function reload() {
   return Promise.all([itemError.value && refreshItem(), treeError.value && refreshTree()])
@@ -59,6 +61,7 @@ watch(tree, () => {
 }, { immediate: true })
 
 function chooseTarget(location: PickedLocation) {
+  if (sent.value) return
   notice.value = null
   if (location.id === currentId.value) {
     notice.value = `Оборудование уже лежит в «${location.name}». Выберите другое место.`
@@ -101,10 +104,7 @@ async function loadPreview() {
 }
 
 const debouncedPreview = useDebounceFn(loadPreview, 200)
-watch([target, quantity, item], () => {
-  opId = null
-  debouncedPreview()
-}, { immediate: true })
+watch([target, quantity, item], () => debouncedPreview(), { immediate: true })
 // A rejected move refreshes the card (and the preview); its reason must stay until the employee changes the move.
 watch([target, quantity], () => {
   submitError.value = null
@@ -139,15 +139,16 @@ const outcome = computed(() => {
   return { title: 'Запись переедет целиком', detail: 'UID, история и фото остаются при ней.' }
 })
 
-const canConfirm = computed(() => !!preview.value && mergeDecided.value && !previewLoading.value && !submitting.value)
+const canConfirm = computed(() => sent.value ? missing.value && !submitting.value : !!preview.value && mergeDecided.value && !previewLoading.value && !submitting.value)
 
 async function confirm() {
   if (!canConfirm.value || !item.value || !target.value) return
   submitting.value = true
   submitError.value = null
-  opId ??= uuidV4()
-  const body: TransferInput = {
-    opId,
+  missing.value = false
+  const repeated = !!sent.value
+  sent.value ??= {
+    opId: uuidV4(),
     itemId: item.value.id,
     targetLocationId: target.value.id,
     quantity: quantity.value,
@@ -156,22 +157,38 @@ async function confirm() {
     mergeIntoId: mergeIntoId.value,
   }
   try {
-    const result = await $fetch<TransferResult>('/api/transfers', { method: 'POST', body })
-    useState<TransferResult | null>(`transfer:${result.opId}`).value = result
-    if (result.status !== 'failed') remember({ id: target.value.id, name: target.value.name, path: target.value.path })
-    await navigateTo(`/result/${result.opId}`)
+    await finish(await sendTransfer(sent.value, repeated))
   }
   catch (e) {
     const err = toApiError(e)
+    if (err.code === 'NETWORK') return
     submitError.value = err
     // A definite rejection means nothing changed: the next attempt is a new operation.
-    if (err.code !== 'NETWORK') opId = null
+    sent.value = null
     if (err.code === 'STALE') await refreshItem()
   }
   finally {
     submitting.value = false
   }
 }
+
+async function finish(result: TransferResult) {
+  useState<TransferResult | null>(`transfer:${result.opId}`).value = result
+  if (target.value && result.status !== 'failed') remember({ id: target.value.id, name: target.value.name, path: target.value.path })
+  await navigateTo(`/result/${result.opId}`)
+}
+
+useIntervalFn(async () => {
+  if (!sent.value || missing.value || submitting.value) return
+  try {
+    const result = await findTransfer(sent.value.opId)
+    if (result) await finish(result)
+    else missing.value = true
+  }
+  catch {
+    // The server cannot be asked yet; the next tick tries again.
+  }
+}, 3000)
 
 /** Scanner on this screen: a shelf label picks the target, an item label opens that item. */
 useScanner(async (code) => {
@@ -251,6 +268,7 @@ useScanner(async (code) => {
 
       <section
         v-if="item.quantity > 1"
+        :inert="!!sent"
         aria-labelledby="qty-heading"
         class="flex flex-col gap-3"
       >
@@ -267,6 +285,7 @@ useScanner(async (code) => {
       </section>
 
       <section
+        :inert="!!sent"
         aria-labelledby="where-heading"
         class="flex flex-col gap-3"
       >
@@ -315,6 +334,7 @@ useScanner(async (code) => {
       <section
         v-if="preview?.mergeCandidates.length"
         ref="mergeSection"
+        :inert="!!sent"
         aria-labelledby="merge-heading"
         class="flex scroll-mt-24 flex-col gap-3"
       >
@@ -437,7 +457,12 @@ useScanner(async (code) => {
           </p>
         </template>
         <StatusStrip
-          v-if="previewError || submitError"
+          v-if="sent && !submitting"
+          class="mt-3"
+          v-bind="unknownOutcome(sent.quantity, target?.name, missing, 'Повторить')"
+        />
+        <StatusStrip
+          v-else-if="previewError || submitError"
           class="mt-3"
           kind="error"
           :message="(submitError ?? previewError)!.message"
@@ -450,12 +475,12 @@ useScanner(async (code) => {
             @click="confirm"
           >
             <OrbLoader
-              v-if="submitting"
+              v-if="submitting || (sent && !missing)"
               :size="28"
               label="Загрузка"
             />
             <Check v-else />
-            {{ submitting ? 'Перемещаем…' : submitError?.code === 'NETWORK' ? 'Повторить' : 'Подтвердить' }}
+            {{ submitting ? 'Перемещаем…' : !sent ? 'Подтвердить' : missing ? 'Повторить' : 'Проверяем…' }}
           </Button>
         </template>
       </ConfirmBar>

@@ -13,5 +13,6 @@ export function toApiError(error: unknown): ApiError {
   if (!status) {
     return { code: 'NETWORK', message: 'Нет связи с сервером терминала. Проверьте сеть и повторите.' }
   }
-  return { code: 'INTERNAL', message: 'Что-то пошло не так. Повторите попытку.' }
+  // Not the terminal's own answer (a proxy's 502, say): what the server did is as unknown as with no answer at all.
+  return { code: 'NETWORK', message: 'Что-то пошло не так. Повторите попытку.' }
 }
