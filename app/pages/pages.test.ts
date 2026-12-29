@@ -745,13 +745,104 @@ describe('cart page', () => {
     await moveButton(page).trigger('click')
     await vi.waitFor(() => expect(moves).toHaveLength(1))
     finishReading()
-    await vi.waitFor(() => expect(useCart().lines.value[1]!.item.quantity).toBe(2.5))
+    await settle(100)
+    // Nothing changes under a running move.
+    expect(useCart().lines.value[1]!.item.quantity).toBe(40)
     finishFirst()
     await vi.waitFor(() => expect(moves).toHaveLength(2))
     expect(moves[1]).toMatchObject({ itemId: 'b', quantity: 1, expectedQuantity: 40, expectedLocationId: item('b', 40).location!.id, targetLocationId: 'shelf2', mergeIntoId: 'x' })
     // Refused as changed, the line stays and is checked anew.
     await settle(500)
     expect(useCart().lines.value.map(line => [line.item.id, line.sent])).toContainEqual(['b', undefined])
+  })
+
+  it('stops reading the cart during a move and calls no moved item missing', async () => {
+    const reads: string[] = []
+    let answerReads = () => {}
+    const reading = new Promise<void>((resolve) => { answerReads = resolve })
+    const ids = ['a', 'b', 'c', 'd', 'e']
+    for (const id of ids) {
+      previews[id] = preview(id)
+      useCart().add(item(id))
+      registerEndpoint(`/api/items/${id}`, async () => {
+        reads.push(id)
+        await reading
+        throw createError({ statusCode: 404, data: { code: 'NOT_FOUND', message: 'Не найдено в Homebox' } })
+      })
+    }
+    let finish = () => {}
+    const wait = new Promise<void>((resolve) => { finish = resolve })
+    registerEndpoint('/api/transfers', { method: 'POST', handler: async (event) => {
+      const { opId, itemId } = await readBody(event)
+      moves.push(itemId)
+      if (itemId === 'b') await wait
+      return { opId, status: 'done', source: { id: itemId, name: `Item ${itemId}` }, target: { location: shelf2 } }
+    } })
+    const page = await mountSuspended(CartPage)
+    scan('SHELF2')
+    await settle(500)
+    await moveButton(page).trigger('click')
+    await vi.waitFor(() => expect(moves).toEqual(['a', 'b']))
+    answerReads()
+    await settle(200)
+    expect(reads).toEqual(['a', 'b', 'c'])
+    expect(useCart().lines.value.map(line => line.item.id)).toEqual(['b', 'c', 'd', 'e'])
+    expect(page.text()).not.toContain('в Homebox больше нет')
+    finish()
+    await vi.waitFor(() => expect(moves).toEqual(ids))
+    await settle(200)
+    expect(page.text()).not.toContain('в Homebox больше нет')
+  })
+
+  it('keeps a line whose answer was lost, even when its record is no longer found', async () => {
+    let answerRead = () => {}
+    const reading = new Promise<void>((resolve) => { answerRead = resolve })
+    registerEndpoint('/api/items/a', async () => {
+      await reading
+      throw createError({ statusCode: 404, data: { code: 'NOT_FOUND', message: 'Не найдено в Homebox' } })
+    })
+    useCart().add(item('a'))
+    const page = await mountSuspended(CartPage)
+    await settle(0)
+    useCart().lines.value[0]!.sent = { opId: 'op', itemId: 'a', targetLocationId: 'shelf2', quantity: 1, expectedQuantity: 1, expectedLocationId: 'shelf', mergeIntoId: null }
+    answerRead()
+    await settle(200)
+    expect(useCart().has('a')).toBe(true)
+    expect(page.text()).not.toContain('в Homebox больше нет')
+  })
+
+  it('checks what stayed against the shelf scanned during the move before it can be sent', async () => {
+    let refuse = () => {}
+    const wait = new Promise<void>((resolve) => { refuse = resolve })
+    registerEndpoint('/api/transfers', { method: 'POST', handler: async (event) => {
+      moves.push(await readBody(event))
+      await wait
+      throw createError({ statusCode: 409, data: { code: 'STALE', message: 'Количество изменилось' } })
+    } })
+    registerEndpoint('/api/items/lookup', event => ({ items: [], location: getQuery(event).code === 'SHELF1' ? { id: 'shelf', name: 'Полка 01' } : shelf2 }))
+    useCart().add(item('b', 40))
+    const page = await mountSuspended(CartPage)
+    scan('SHELF2')
+    await settle(500)
+    await moveButton(page).trigger('click')
+    await vi.waitFor(() => expect(moves).toHaveLength(1))
+    scan('SHELF1')
+    await settle(300)
+    // The cart is read again after the run; until then the answers are about the previous shelf.
+    let answerRead = () => {}
+    const reading = new Promise<void>((resolve) => { answerRead = resolve })
+    registerEndpoint('/api/items/b', async () => {
+      await reading
+      return { ...item('b', 40), locationPath: [] }
+    })
+    refuse()
+    await settle(200)
+    expect(useCart().lines.value[0]!.sent).toBeUndefined()
+    expect(moveButton(page).attributes('disabled')).toBeDefined()
+    expect(page.text()).toContain('Проверяем по Homebox')
+    answerRead()
+    await settle(500)
+    expect(moveButton(page).attributes('disabled')).toBeUndefined()
   })
 
   it('checks a line again when the item turns out to lie elsewhere', async () => {

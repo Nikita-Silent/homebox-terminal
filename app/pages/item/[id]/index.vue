@@ -28,8 +28,8 @@ const back = computed(() => backTarget(previous, shelf.value, placeId => pathTo(
 useLookupScanner({
   scan: () => { notice.value = null },
   found: (found, code) => {
-    if (found.location) return navigateTo(`/item/${id.value}/move?to=${found.location.id}`)
-    if (found.items.length === 1) return navigateTo(`/item/${found.items[0]!.id}`)
+    if (found.location) return `/item/${id.value}/move?to=${found.location.id}`
+    if (found.items.length === 1) return `/item/${found.items[0]!.id}`
     notice.value = `Код «${code}» не найден в Homebox`
   },
   failed: (message) => { notice.value = message },

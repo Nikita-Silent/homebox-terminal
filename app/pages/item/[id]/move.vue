@@ -236,7 +236,7 @@ const { cancel: cancelScan } = useLookupScanner({
       if (location) chooseTarget(location)
       return
     }
-    if (found.items.length === 1 && found.items[0]!.id !== id.value) return navigateTo(`/item/${found.items[0]!.id}`)
+    if (found.items.length === 1 && found.items[0]!.id !== id.value) return `/item/${found.items[0]!.id}`
     notice.value = `Код «${code}» — это не этикетка полки`
   },
   failed: (message) => { notice.value = message },

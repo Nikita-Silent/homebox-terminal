@@ -102,9 +102,10 @@ async function refreshItems(open = lines.value.filter(line => !line.sent)) {
   const queue = [...open]
   // Three at a time, two Homebox requests each: thirty at once, as HTTP/2 lets them go, take Homebox three times longer.
   await Promise.all([1, 2, 3].map(async () => {
-    for (let line; !gone() && (line = queue.shift());) {
+    for (let line; !gone() && !moving.value && (line = queue.shift());) {
       try {
         const fresh = await $fetch<ItemDetail>(`/api/items/${line.item.id}`)
+        if (moving.value || line.sent) continue
         line.item = fresh
         line.quantity = keepChosen(line.quantity, fresh.quantity)
       }
@@ -113,9 +114,11 @@ async function refreshItems(open = lines.value.filter(line => !line.sent)) {
       }
     }
   }))
-  if (vanished.length && !gone()) {
-    for (const line of vanished) forget(line.item.id)
-    notice.value = `Убрано из корзины, в Homebox больше нет: ${vanished.map(line => line.item.name).join(', ')}`
+  // A move takes records out of Homebox by itself: what it does to its lines is for its own answers to tell.
+  const removed = vanished.filter(line => !moving.value && !line.sent)
+  if (removed.length && !gone()) {
+    for (const line of removed) forget(line.item.id)
+    notice.value = `Убрано из корзины, в Homebox больше нет: ${removed.map(line => line.item.name).join(', ')}`
   }
 }
 onMounted(() => refreshItems())
@@ -228,16 +231,19 @@ async function recheckBusy() {
   await previewAll(busy())
 }
 
+/** The answers on the screen are about the previous shelf or quantity: the lines are «being checked» until the new ones. */
+function awaitPreview() {
+  if (!target.value || moving.value) return
+  previewSeq++
+  for (const line of lines.value) if (!line.sent) Object.assign(lineState(line.item.id), { preview: null, error: null, loading: true })
+}
+
 const debouncedPreview = useDebounceFn(() => previewAll(), 250)
 watch(
   // One string: an array would be new, hence «changed», every time an item is read again.
   () => [target.value?.id, ...lines.value.map(l => `${l.item.id}:${l.quantity}:${l.item.quantity}:${l.item.location?.id}`)].join(),
   () => {
-    // The answers on the screen are about the previous shelf or quantity: the lines are «being checked» until the new ones.
-    if (target.value && !moving.value) {
-      previewSeq++
-      for (const line of lines.value) if (!line.sent) Object.assign(lineState(line.item.id), { preview: null, error: null, loading: true })
-    }
+    awaitPreview()
     debouncedPreview()
   },
 )
@@ -338,6 +344,8 @@ async function moveAll() {
   }
 
   moving.value = false
+  // Another shelf may have been scanned during the run.
+  awaitPreview()
   undo.value = null
   const done = finished.value
   if (done.length) remember({ id: place.id, name: place.name, path: place.path })

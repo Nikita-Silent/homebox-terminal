@@ -130,7 +130,7 @@ const keyClass = 't-num frame flex h-20 items-center justify-center bg-paper tex
         </p>
         <p class="mt-2 text-lg">
           Администратор сервера задаёт первого администратора в настройках: NUXT_ADMIN_NAME и NUXT_ADMIN_PIN (6–8 цифр),
-          затем перезапускает терминал.
+          затем выполняет docker compose up -d.
         </p>
       </div>
 

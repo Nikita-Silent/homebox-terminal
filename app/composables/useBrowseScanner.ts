@@ -2,10 +2,10 @@
 export function useBrowseScanner(onUnknown: (message: string) => void) {
   useLookupScanner({
     found: (found, code) => {
-      if (found.location) return navigateTo(`/browse/${found.location.id}`)
-      if (found.items.length === 1) return navigateTo(`/item/${found.items[0]!.id}`)
-      return navigateTo({ path: '/', query: { q: code } })
+      if (found.location) return `/browse/${found.location.id}`
+      if (found.items.length === 1) return `/item/${found.items[0]!.id}`
+      return { path: '/', query: { q: code } }
     },
-    failed: message => onUnknown(message),
+    failed: (message) => { onUnknown(message) },
   })
 }
