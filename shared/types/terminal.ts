@@ -116,8 +116,16 @@ export interface TransferResult {
     /** Full location path from the root down to the target location. */
     path: LocationRef[]
   } | null
-  /** Human-readable reason for `failed` / `needs_attention`. */
+  /** Human-readable reason for `failed` / `needs_attention`, or what to fix after a `done` one. */
   message: string | null
+  /** Set when the operation came through MCP. */
+  via?: Via
+}
+
+/** The MCP token an operation came through, as it was at that moment. */
+export interface Via {
+  id: string
+  name: string
 }
 
 /** Who performed an operation, as recorded at that moment (names may change later). */
@@ -173,6 +181,8 @@ export interface JournalEntry {
   target: { id: string, name: string, assetId: string, quantity: number } | null
   sourceRemoved: boolean
   message: string | null
+  /** Absent for operations made on the terminal. */
+  via?: Via
 }
 
 export interface JournalFilter {

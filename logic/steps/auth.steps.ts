@@ -209,19 +209,22 @@ function tokenCommand(s: AuthWorld, ...args: string[]) {
   }).trim()
 }
 
-When('на сервере выпускают токен для {string}', (state, name: string) => {
-  const s = a(state)
+function issueToken(s: AuthWorld, name: string, ...flags: string[]) {
   s.mcpToken = null
   s.mcpError = null
   try {
-    s.mcpToken = tokenCommand(s, 'issue', name, 'Claude Code')
+    s.mcpToken = tokenCommand(s, 'issue', ...flags, name, 'Claude Code')
   }
   catch (error) {
     s.mcpError = (error as { stderr: string }).stderr
   }
   // The command uses the real clock.
   s.now = new Date()
-})
+}
+
+When('на сервере выпускают токен для {string}', (state, name: string) => issueToken(a(state), name))
+
+When('на сервере выпускают токен с правом перемещать для {string}', (state, name: string) => issueToken(a(state), name, '--transfer'))
 
 When('токен отзывают', (state) => {
   const s = a(state)
@@ -254,6 +257,16 @@ Then('токен не действует', (state) => {
   expect(s.auth.authenticateApiToken(s.mcpToken!)).toBeNull()
 })
 
+Then('токен только читает', (state) => {
+  const s = a(state)
+  expect(s.auth.authenticateApiToken(s.mcpToken!)?.scope).toBe('read')
+})
+
+Then('токен читает и перемещает', (state) => {
+  const s = a(state)
+  expect(s.auth.authenticateApiToken(s.mcpToken!)?.scope).toBe('transfer')
+})
+
 Then('выпуск отклонён с сообщением {string}', (state, text: string) => {
   const s = a(state)
   expect(s.mcpToken).toBeNull()
@@ -270,6 +283,15 @@ When(
   '{string} переносит {int} шт. {string} с полки {string} на полку {string}',
   async (state, who: string, quantity: number, name: string, from: string, to: string) => {
     await transfer(w(state), { quantity, name, from, to, actor: actorOf(who) })
+  },
+)
+
+When(
+  'ИИ-клиент переносит по этому токену {int} шт. {string} с полки {string} на полку {string}',
+  async (state, quantity: number, name: string, from: string, to: string) => {
+    const s = a(state)
+    const token = s.auth.authenticateApiToken(s.mcpToken!)!
+    await transfer(w(state), { quantity, name, from, to, actor: token.user, via: { id: token.id, name: token.name } })
   },
 )
 
@@ -313,3 +335,15 @@ Then(
     }))
   },
 )
+
+Then('в журнале у {string} {int} шт. с пометкой MCP и токеном {string}', (state, who: string, quantity: number, token: string) => {
+  expect(journal(a(state))).toContainEqual(expect.objectContaining({
+    actor: expect.objectContaining({ name: who }), quantity, via: expect.objectContaining({ name: token }),
+  }))
+})
+
+Then('в журнале у {string} {int} шт. без пометки MCP', (state, who: string, quantity: number) => {
+  const entry = journal(a(state)).find(e => e.actor?.name === who && e.quantity === quantity)
+  expect(entry).toBeDefined()
+  expect(entry!.via).toBeUndefined()
+})

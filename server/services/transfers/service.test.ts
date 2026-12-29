@@ -599,6 +599,41 @@ describe('a question about an operation that is still being accepted', () => {
   })
 })
 
+describe('the UID of a new record', () => {
+  /** Someone creates a record in Homebox at the same moment, and it gets the UID of the copy. */
+  function collide(assetId?: string) {
+    hb.setFault((method, _args, when) => {
+      if (method !== 'renameEntity' || when !== 'after') return
+      const copy = hb.items().find(i => i.id.startsWith('copy-'))!
+      if (assetId) copy.assetId = assetId
+      hb.addItem('stranger', 'Чужая запись', 'shelf-a', { assetId: copy.assetId })
+    })
+  }
+
+  it('that another record has too is reported, though the move is done', async () => {
+    collide()
+    const request = input()
+    const result = await service.execute(request, ACTOR)
+    expect(result).toMatchObject({ status: 'done', message: expect.stringMatching(/^UID 000-\d{3} есть и у другой записи/) })
+    expect(service.listJournal({ from: '2000', to: '2100' })[0]).toMatchObject({ status: 'done', message: result.message })
+    expect(await service.execute(request, ACTOR)).toEqual(result)
+  })
+
+  it('is checked again when the first check got no answer', async () => {
+    failOnce('getByAssetId', 'before')
+    const request = input()
+    expect((await service.execute(request, ACTOR)).status).toBe('pending')
+    collide()
+    hb.addItem('stranger', 'Чужая запись', 'shelf-a', { assetId: hb.items().find(i => i.id.startsWith('copy-'))!.assetId })
+    expect((await service.resumePending())[0]).toMatchObject({ status: 'done', message: expect.stringContaining('есть и у другой записи') })
+  })
+
+  it('is not checked when Homebox does not number records', async () => {
+    collide('000-000')
+    expect(await service.execute(input(), ACTOR)).toMatchObject({ status: 'done', message: null })
+  })
+})
+
 describe('names too long for a copy', () => {
   const name = 'я'.repeat(107)
   beforeEach(() => hb.addItem('long', name, 'shelf-a', { quantity: 3 }))

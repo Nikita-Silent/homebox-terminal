@@ -9,6 +9,7 @@ import type {
   TransferPreview,
   TransferPreviewInput,
   TransferResult,
+  Via,
 } from '../../../shared/types/terminal'
 import type {
   HomeboxPort,
@@ -412,6 +413,15 @@ export function createTransferService(deps: TransferServiceDeps) {
     return (list.items ?? []).filter(item => item.name.startsWith(marker))
   }
 
+  /**
+   * Homebox gives the same UID to records made at the same moment. Our copies are made one at a time,
+   * but someone may create a record in Homebox itself. UID 0 means that numbering is off there.
+   */
+  async function sharedUidNotice({ assetId }: HbEntity) {
+    if (!Number(assetId.replace('-', '')) || (await homebox.getByAssetId(assetId)).length < 2) return undefined
+    return `UID ${assetId} есть и у другой записи. Исправьте его в Homebox, прежде чем печатать этикетку.`
+  }
+
   async function runStep(record: TransferRecord, step: StepName) {
     const { plan } = record
     const state = record.steps[step] ?? { status: 'pending' }
@@ -513,6 +523,7 @@ export function createTransferService(deps: TransferServiceDeps) {
           setStep(record, step, { status: 'sent' })
           await homebox.renameEntity(copy.id, copy.name.slice(marker.length))
         }
+        record.notice = await sharedUidNotice(copy)
         setStep(record, step, { status: 'done' })
       }
     }
@@ -568,6 +579,7 @@ export function createTransferService(deps: TransferServiceDeps) {
       sourceRemoved,
       target,
       message: record.message,
+      via: record.via,
     }
   }
 
@@ -593,7 +605,7 @@ export function createTransferService(deps: TransferServiceDeps) {
         }
       }
       record.status = 'done'
-      record.message = null
+      record.message = record.notice ?? null
     }
     catch (error) {
       const steps = Object.values(record.steps)
@@ -637,7 +649,7 @@ export function createTransferService(deps: TransferServiceDeps) {
     return record.result
   }
 
-  async function execute(input: TransferInput, actor: Actor): Promise<TransferResult> {
+  async function execute(input: TransferInput, actor: Actor, via?: Via): Promise<TransferResult> {
     return withLocks([`op:${input.opId}`], async () => {
       const existing = journal.get(input.opId)
       if (existing) {
@@ -657,6 +669,7 @@ export function createTransferService(deps: TransferServiceDeps) {
           opId: input.opId,
           status: 'pending',
           actor: { id: actor.id, name: actor.name },
+          via,
           input,
           plan: accepted,
           context,
@@ -729,6 +742,7 @@ export function createTransferService(deps: TransferServiceDeps) {
         : null,
       sourceRemoved: result.sourceRemoved,
       message: record.message,
+      via: record.via,
     }
   }
 

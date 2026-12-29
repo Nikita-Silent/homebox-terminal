@@ -2,7 +2,7 @@
 // против настоящего сервиса перемещений; вместо Homebox — его точная in-memory копия.
 import { After, Before, Given, Then, When } from 'quickpickle'
 import { expect } from 'vitest'
-import type { Actor, TransferInput, TransferPreview, TransferResult } from '../../shared/types/terminal'
+import type { Actor, TransferInput, TransferPreview, TransferResult, Via } from '../../shared/types/terminal'
 import type { HbEntity } from '../../server/homebox/types'
 import { HomeboxError } from '../../server/homebox/client'
 import { createFakeHomebox } from '../../server/services/transfers/fake-homebox'
@@ -94,7 +94,7 @@ async function run(s: World, fn: () => Promise<TransferResult>) {
 /** What the terminal does on «Подтвердить»: preview, take the suggested choice, execute. */
 export async function transfer(
   s: World,
-  opts: { quantity: number, name: string, from: string, to: string, seen?: number, separate?: boolean, actor?: Actor },
+  opts: { quantity: number, name: string, from: string, to: string, seen?: number, separate?: boolean, actor?: Actor, via?: Via },
 ) {
   const source = theRecord(s, opts.name, opts.from)
   ensureShelf(s, opts.to)
@@ -116,7 +116,7 @@ export async function transfer(
     }
   }
   s.lastInput = { ...base, opId: newOpId(s), mergeIntoId }
-  await run(s, () => s.service.execute(s.lastInput!, opts.actor ?? s.actor))
+  await run(s, () => s.service.execute(s.lastInput!, opts.actor ?? s.actor, opts.via))
 }
 
 const STATUS: Record<string, TransferResult['status']> = {
@@ -200,6 +200,15 @@ Given('связь с Homebox оборвётся после шага {string}', (
       fired = true
       throw new HomeboxError(0, 'связь оборвалась')
     }
+  })
+})
+
+Given('в Homebox одновременно создадут запись с тем же UID, что у новой', (state) => {
+  const s = w(state)
+  s.hb.setFault((method, _args, when) => {
+    if (method !== 'renameEntity' || when !== 'after') return
+    const { assetId } = s.hb.items().at(-1)!
+    addRecord(s, 'Чужая запись', 'Склад', 1, { assetId })
   })
 })
 
