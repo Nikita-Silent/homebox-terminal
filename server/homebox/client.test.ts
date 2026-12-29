@@ -89,16 +89,16 @@ describe('Homebox client', () => {
     expect(calls[0]!.url).toBe('http://hb:7745/api/v1/assets/000-011')
   })
 
-  it('reports Homebox errors with status and message', async () => {
+  it('reports Homebox errors by status, without their text', async () => {
     const { client } = setup(() => Response.json({ error: 'entity not found' }, { status: 404, statusText: 'Not Found' }))
     const error = await client.getEntity('x').catch(e => e)
     expect(error).toBeInstanceOf(HomeboxError)
-    expect(error).toMatchObject({ status: 404, message: 'entity not found', isNotFound: true })
+    expect(error).toMatchObject({ status: 404, message: 'HTTP 404', isNotFound: true })
   })
 
-  it('falls back to the status text for non-JSON errors', async () => {
+  it('reports non-JSON errors by status too', async () => {
     const { client } = setup(() => new Response('<html>', { status: 502, statusText: 'Bad Gateway' }))
-    await expect(client.getLocationTree()).rejects.toMatchObject({ status: 502, message: 'Bad Gateway', isNotFound: false })
+    await expect(client.getLocationTree()).rejects.toMatchObject({ status: 502, message: 'HTTP 502', isNotFound: false })
   })
 
   it('does not take a 404 of a proxy for a missing record', async () => {

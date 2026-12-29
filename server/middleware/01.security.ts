@@ -11,9 +11,8 @@ const SAFE_METHODS = new Set(['GET', 'HEAD', 'OPTIONS'])
 export default defineEventHandler((event) => {
   if (!event.path.startsWith('/api/')) return
 
-  const allowed = allowedHosts()
   const host = (getRequestHeader(event, 'host') ?? '').toLowerCase()
-  if (allowed.size && !allowed.has(host) && !allowed.has(host.replace(/:\d+$/, ''))) {
+  if (allowedHosts().size && !isAllowedHost(host)) {
     throw toHttpError(new TransferError('VALIDATION', `Хост «${host}» не разрешён (NUXT_ALLOWED_HOSTS)`))
   }
 
@@ -35,12 +34,3 @@ export default defineEventHandler((event) => {
     if (originHost !== host) throw toHttpError(new TransferError('VALIDATION', 'Запрос с чужого сайта отклонён'))
   }
 })
-
-let cached: { raw: string, hosts: Set<string> } | null = null
-function allowedHosts(): Set<string> {
-  const raw = useRuntimeConfig().allowedHosts
-  if (cached?.raw !== raw) {
-    cached = { raw, hosts: new Set(raw.split(',').map(h => h.trim().toLowerCase()).filter(Boolean)) }
-  }
-  return cached.hosts
-}

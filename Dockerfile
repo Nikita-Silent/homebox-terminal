@@ -16,6 +16,7 @@ ENV NODE_ENV=production \
     PORT=3000 \
     NUXT_JOURNAL_PATH=/data/journal.sqlite
 COPY --from=build /app/.output ./.output
+COPY scripts/mcp-token.mjs ./
 RUN mkdir -p /data && chown node:node /data
 USER node
 VOLUME ["/data"]

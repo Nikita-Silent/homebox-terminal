@@ -19,26 +19,33 @@ const STATUS_BY_CODE: Record<TerminalErrorCode, number> = {
   INTERNAL: 500,
 }
 
-function terminalError(code: TerminalErrorCode, message: string) {
-  return createError({ statusCode: STATUS_BY_CODE[code], statusMessage: code, message, data: { code, message } })
+interface TerminalError {
+  code: TerminalErrorCode
+  message: string
+}
+
+/** Stable code and message of a failure, for the UI and for MCP clients. Homebox's own text is never passed on. */
+export function toTerminalError(error: unknown): TerminalError {
+  if (error instanceof TransferError) return { code: error.code, message: error.message }
+  if (error instanceof HomeboxError) {
+    if (error.status === 401 || error.status === 403) {
+      return { code: 'HOMEBOX_UNAUTHORIZED', message: 'Homebox отклонил ключ доступа. Проверьте NUXT_HOMEBOX_TOKEN.' }
+    }
+    if (error.isNotFound) return { code: 'NOT_FOUND', message: 'Не найдено в Homebox' }
+    if (error.status === 0 || error.status >= 500) {
+      return { code: 'HOMEBOX_UNAVAILABLE', message: 'Homebox недоступен. Проверьте сеть и повторите.' }
+    }
+    return { code: 'INTERNAL', message: `Homebox отклонил запрос (код ${error.status})` }
+  }
+  console.error(error)
+  return { code: 'INTERNAL', message: 'Внутренняя ошибка сервера' }
 }
 
 /** Converts service and Homebox errors into HTTP errors with a stable `data.code` for the UI. */
 export function toHttpError(error: unknown) {
-  if (error instanceof TransferError) return terminalError(error.code, error.message)
-  if (error instanceof HomeboxError) {
-    if (error.status === 401 || error.status === 403) {
-      return terminalError('HOMEBOX_UNAUTHORIZED', 'Homebox отклонил ключ доступа. Проверьте NUXT_HOMEBOX_TOKEN.')
-    }
-    if (error.isNotFound) return terminalError('NOT_FOUND', 'Не найдено в Homebox')
-    if (error.status === 0 || error.status >= 500) {
-      return terminalError('HOMEBOX_UNAVAILABLE', 'Homebox недоступен. Проверьте сеть и повторите.')
-    }
-    return terminalError('INTERNAL', `Ошибка Homebox: ${error.message}`)
-  }
   if (error && typeof error === 'object' && 'statusCode' in error) return error
-  console.error(error)
-  return terminalError('INTERNAL', 'Внутренняя ошибка сервера')
+  const { code, message } = toTerminalError(error)
+  return createError({ statusCode: STATUS_BY_CODE[code], statusMessage: code, message, data: { code, message } })
 }
 
 /** Wraps a handler so every failure is reported in the terminal error format. */

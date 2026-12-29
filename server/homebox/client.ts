@@ -5,6 +5,7 @@ import type {
   HbEntityPatch,
   HbPathItem,
   HbStatus,
+  HbTag,
   HbTreeItem,
 } from './types'
 
@@ -59,7 +60,8 @@ export function createHomeboxClient(options: HomeboxClientOptions) {
       const data = await response.json().catch(() => null) as { error?: string } | null
       // Homebox explains its 404 in JSON. Any other comes from a proxy in front of it and says nothing about the record.
       if (response.status === 404 && !data?.error) throw new HomeboxError(0, 'Homebox is unreachable: 404 from a proxy')
-      throw new HomeboxError(response.status, data?.error ?? response.statusText)
+      // Homebox's own text stays here: messages reach the screen, the journal, the log and MCP clients.
+      throw new HomeboxError(response.status, `HTTP ${response.status}`)
     }
     return response
   }
@@ -69,9 +71,10 @@ export function createHomeboxClient(options: HomeboxClientOptions) {
     try {
       return await response.json() as T
     }
-    catch (error) {
+    catch {
       // Homebox answered but the body was cut off: like a lost answer, the write may have been applied.
-      throw new HomeboxError(0, `Homebox answer was cut off: ${(error as Error).message}`)
+      // The parser's message quotes the body, so it is not passed on.
+      throw new HomeboxError(0, 'Homebox answer was cut off or unreadable')
     }
   }
 
@@ -118,6 +121,10 @@ export function createHomeboxClient(options: HomeboxClientOptions) {
 
     getLocationTree() {
       return request<HbTreeItem[]>('GET', '/entities/tree')
+    },
+
+    async getTags() {
+      return await request<HbTag[] | null>('GET', '/tags') ?? []
     },
 
     /** Path from the root to the entity itself (the last element is the entity). */

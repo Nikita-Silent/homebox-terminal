@@ -1,4 +1,8 @@
-// Словарь шагов для входа (06-login) и журнала перемещений (07-journal).
+// Словарь шагов для входа (06-login), журнала перемещений (07-journal) и токенов MCP (08-mcp).
+import { execFileSync } from 'node:child_process'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { After, Before, Given, Then, When } from 'quickpickle'
 import { expect } from 'vitest'
 import type { UserRole } from '../../shared/types/terminal'
@@ -9,11 +13,15 @@ import { transfer, w } from './transfer.steps'
 
 interface AuthWorld extends World {
   auth: ReturnType<typeof createAuthService>
+  /** The database is a real file: the token command opens it as another process. */
+  dir: string
   /** Name → id and PIN of every employee the scenario created. */
   people: Map<string, { id: string, pin: string }>
   token: string | null
   signedInAs: string | null
   authError: TransferError | null
+  mcpToken: string | null
+  mcpError: string | null
 }
 
 const a = (state: unknown) => state as AuthWorld
@@ -21,20 +29,24 @@ const ROLES: Record<string, UserRole> = { сотрудник: 'staff', адми�
 const DAY = 86_400_000
 
 function newAuth(s: AuthWorld) {
-  return createAuthService({ path: ':memory:', now: () => s.now, idleMinutes: 15, maxAttempts: 5, lockMinutes: 5 })
+  return createAuthService({ path: join(s.dir, 'journal.sqlite'), now: () => s.now, idleMinutes: 15, maxAttempts: 5, lockMinutes: 5 })
 }
 
 Before(async (state) => {
   const s = a(state)
+  s.dir = mkdtempSync(join(tmpdir(), 'hbt-logic-'))
   s.auth = newAuth(s)
   s.people = new Map()
   s.token = null
   s.signedInAs = null
   s.authError = null
+  s.mcpToken = null
+  s.mcpError = null
 })
 
 After(async (state) => {
   a(state).auth.close()
+  rmSync(a(state).dir, { recursive: true })
 })
 
 function person(s: AuthWorld, name: string) {
@@ -99,6 +111,8 @@ Given('{string} вошёл в терминал', async (state, name: string) => 
 Given('в терминале нет ни одного администратора', (state) => {
   const s = a(state)
   s.auth.close()
+  rmSync(s.dir, { recursive: true })
+  s.dir = mkdtempSync(join(tmpdir(), 'hbt-logic-'))
   s.auth = newAuth(s)
   s.people.clear()
 })
@@ -185,6 +199,65 @@ Then('{string} может войти с PIN {string} как администра
   await signIn(s, name, pin)
   expect(s.authError?.message ?? null).toBeNull()
   expect(s.auth.authenticate(s.token!)?.role).toBe('admin')
+})
+
+// ── Токены MCP ───────────────────────────────────────────────────────────────
+
+function tokenCommand(s: AuthWorld, ...args: string[]) {
+  return execFileSync(process.execPath, ['scripts/mcp-token.mjs', ...args], {
+    env: { NUXT_JOURNAL_PATH: join(s.dir, 'journal.sqlite') }, encoding: 'utf8', stdio: 'pipe',
+  }).trim()
+}
+
+When('на сервере выпускают токен для {string}', (state, name: string) => {
+  const s = a(state)
+  s.mcpToken = null
+  s.mcpError = null
+  try {
+    s.mcpToken = tokenCommand(s, 'issue', name, 'Claude Code')
+  }
+  catch (error) {
+    s.mcpError = (error as { stderr: string }).stderr
+  }
+  // The command uses the real clock.
+  s.now = new Date()
+})
+
+When('токен отзывают', (state) => {
+  const s = a(state)
+  tokenCommand(s, 'revoke', tokenCommand(s, 'list').split('\t')[0]!)
+})
+
+When('прошло {int} дней', (state, days: number) => {
+  const s = a(state)
+  s.now = new Date(s.now.getTime() + days * DAY)
+})
+
+When('прошёл ещё день', (state) => {
+  const s = a(state)
+  s.now = new Date(s.now.getTime() + DAY)
+})
+
+When('администратор снова включает {string}', async (state, name: string) => {
+  const s = a(state)
+  await s.auth.updateUser(person(s, name).id, { active: true })
+})
+
+Then('токен действует', (state) => {
+  const s = a(state)
+  expect(s.mcpError).toBeNull()
+  expect(s.auth.authenticateApiToken(s.mcpToken!)).not.toBeNull()
+})
+
+Then('токен не действует', (state) => {
+  const s = a(state)
+  expect(s.auth.authenticateApiToken(s.mcpToken!)).toBeNull()
+})
+
+Then('выпуск отклонён с сообщением {string}', (state, text: string) => {
+  const s = a(state)
+  expect(s.mcpToken).toBeNull()
+  expect(s.mcpError).toContain(text)
 })
 
 // ── Журнал ───────────────────────────────────────────────────────────────────

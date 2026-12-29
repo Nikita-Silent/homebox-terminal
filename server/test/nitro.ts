@@ -24,6 +24,7 @@ export interface TestConfig {
 const H3_GLOBALS = [
   'defineEventHandler', 'getRouterParam', 'getQuery', 'readBody', 'setResponseHeaders', 'setCookie',
   'deleteCookie', 'getCookie', 'getRequestHeader', 'getRequestProtocol', 'createError',
+  'getRequestURL',
 ] as const
 
 // Mutable holders: globals are installed once per test file, the instances change per test.
@@ -66,6 +67,8 @@ export async function installNitroGlobals() {
     import('../utils/homebox-version'),
     import('../utils/homebox-link'),
     import('../utils/auth'),
+    import('../utils/allowed-hosts'),
+    import('../utils/inventory'),
   ])
   for (const mod of modules) {
     for (const [name, value] of Object.entries(mod)) {
@@ -75,7 +78,7 @@ export async function installNitroGlobals() {
   }
 }
 
-const ROUTES: [method: 'get' | 'post' | 'patch', path: string, file: () => Promise<{ default: h3.EventHandler }>][] = [
+const ROUTES: [method: 'get' | 'post' | 'patch' | 'use', path: string, file: () => Promise<{ default: h3.EventHandler }>][] = [
   ['get', '/api/health', () => import('../api/health.get')],
   ['get', '/api/items', () => import('../api/items/index.get')],
   ['get', '/api/items/all', () => import('../api/items/all.get')],
@@ -95,6 +98,8 @@ const ROUTES: [method: 'get' | 'post' | 'patch', path: string, file: () => Promi
   ['post', '/api/admin/users', () => import('../api/admin/users/index.post')],
   ['patch', '/api/admin/users/:id', () => import('../api/admin/users/[id].patch')],
   ['get', '/api/admin/journal', () => import('../api/admin/journal.get')],
+  ['use', '/mcp', () => import('../routes/mcp')],
+  ['use', '/.well-known/**', () => import('../routes/.well-known/[...]')],
 ]
 
 export interface RequestOptions {
@@ -140,8 +145,9 @@ export async function createTestServer(config: Partial<TestConfig> = {}) {
   })
   hb.addItem('bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb', 'Крокодилы', '22222222-2222-4222-8222-222222222222', { quantity: 1 })
 
-  const journal = createSqliteJournal(':memory:')
-  const auth = createAuthService({ path: ':memory:', now: () => now, idleMinutes: config.session?.idleMinutes ?? 15 })
+  const path = config.journalPath ?? ':memory:'
+  const journal = createSqliteJournal(path)
+  const auth = createAuthService({ path, now: () => now, idleMinutes: config.session?.idleMinutes ?? 15 })
   const transfers = createTransferService({ homebox: hb.port, journal, now: () => now })
   current.config = { ...defaultConfig(), ...config }
   current.homebox = hb.client
@@ -222,6 +228,7 @@ export async function createTestServer(config: Partial<TestConfig> = {}) {
     transfers,
     journal,
     config: current.config,
+    app,
     request,
     signIn,
     withPeople,
