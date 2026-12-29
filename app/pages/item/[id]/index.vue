@@ -25,23 +25,14 @@ onMounted(() => loadTree())
 const back = computed(() => backTarget(previous, shelf.value, placeId => pathTo(placeId)?.at(-1)?.name ?? null))
 
 /** Scanning a shelf here jumps straight to the move screen with that shelf chosen. */
-useScanner(async (code) => {
-  notice.value = null
-  try {
-    const found = await lookupCode(code)
-    if (found.location) {
-      await navigateTo(`/item/${id.value}/move?to=${found.location.id}`)
-    }
-    else if (found.items.length === 1) {
-      await navigateTo(`/item/${found.items[0]!.id}`)
-    }
-    else {
-      notice.value = `Код «${code}» не найден в Homebox`
-    }
-  }
-  catch (e) {
-    notice.value = toApiError(e).message
-  }
+useLookupScanner({
+  scan: () => { notice.value = null },
+  found: (found, code) => {
+    if (found.location) return `/item/${id.value}/move?to=${found.location.id}`
+    if (found.items.length === 1) return `/item/${found.items[0]!.id}`
+    notice.value = `Код «${code}» не найден в Homebox`
+  },
+  failed: (message) => { notice.value = message },
 })
 </script>
 

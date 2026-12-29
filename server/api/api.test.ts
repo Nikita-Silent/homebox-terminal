@@ -1,3 +1,7 @@
+import { createServer, request as httpRequest } from 'node:http'
+import type { ClientRequest, Server } from 'node:http'
+import type { AddressInfo, Socket } from 'node:net'
+import { toNodeListener } from 'h3'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { HomeboxError } from '../homebox/client'
 import type { TestServer } from '../test/nitro'
@@ -145,6 +149,58 @@ describe('request guards', () => {
     }
     const same = await s.request('POST', '/api/auth/logout', { body: {}, cookie: staff, headers: { origin: `http://${HOST}` } })
     expect(same.status).toBe(200)
+  })
+
+  describe('over real HTTP', () => {
+    let server: Server
+    const send = (headers: Record<string, string> = {}) => httpRequest({
+      port: (server.address() as AddressInfo).port, path: '/api/auth/login', method: 'POST', headers: { host: HOST, ...json, ...headers },
+    })
+    const answer = (upload: ClientRequest) => new Promise<{ status: number, data: { code: string } }>((resolve, reject) => {
+      upload.on('error', reject).on('response', async (response) => {
+        let text = ''
+        for await (const chunk of response.setEncoding('utf8')) text += chunk
+        resolve({ status: response.statusCode!, data: JSON.parse(text).data })
+      })
+    })
+    beforeEach(async () => {
+      server = createServer(toNodeListener(s.app))
+      await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+    })
+    afterEach(() => {
+      server.closeAllConnections()
+      server.close()
+    })
+
+    it('refuses a sign-in body over 64 KB with 413, with and without Content-Length', async () => {
+      const sized = (bytes: number) => JSON.stringify({ pad: 'x'.repeat(bytes - 10) })
+      for (const headers of [{}, { 'transfer-encoding': 'chunked' }] as Record<string, string>[]) {
+        const fits = send(headers)
+        fits.end(sized(64 * 1024))
+        expect(await answer(fits)).toMatchObject({ status: 422, data: { code: 'VALIDATION' } })
+        const large = send(headers)
+        large.end(sized(64 * 1024 + 1))
+        expect(await answer(large)).toMatchObject({ status: 413, data: { code: 'VALIDATION' } })
+      }
+    })
+
+    it('refuses a declared large body before any of it arrives', async () => {
+      const upload = send({ 'content-length': String(64 * 1024 + 1) })
+      upload.flushHeaders()
+      expect((await answer(upload)).status).toBe(413)
+    })
+
+    it('hangs up on an endless body', async () => {
+      const socket = new Promise<Socket>(resolve => server.once('connection', resolve))
+      const upload = send()
+      const closed = new Promise(resolve => upload.on('close', resolve))
+      const answered = answer(upload)
+      const feed = setInterval(() => upload.write(Buffer.alloc(16 * 1024, 'x')), 1)
+      expect((await answered).status).toBe(413)
+      await closed
+      clearInterval(feed)
+      expect((await socket).bytesRead).toBeLessThan(1024 * 1024)
+    })
   })
 
   it('lets reads through without an Origin check', async () => {
@@ -329,6 +385,20 @@ describe('transfers', () => {
     ...extra,
   })
   const opId = '0a0a0a0a-0a0a-4a0a-8a0a-0a0a0a0a0a0a'
+
+  it('explains a journal that cannot be written, and leaves Homebox alone', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {})
+    const full = () => {
+      throw Object.assign(new Error('database or disk is full'), { code: 'ERR_SQLITE_ERROR', errcode: 13 })
+    }
+    const unwritable = { status: 500, code: 'INTERNAL', message: expect.stringContaining('не может записать журнал') }
+    vi.spyOn(s.journal, 'insert').mockImplementation(full)
+    expect(await s.request('POST', '/api/transfers', { cookie: staff, body: body(s, { opId, mergeIntoId: null }) })).toMatchObject(unwritable)
+    expect(s.hb.get(s.ids.switches)).toMatchObject({ quantity: 3, parent: { id: s.ids.shelf1 } })
+    // The session's last use is written before any other request.
+    vi.spyOn(s.auth, 'authenticate').mockImplementation(full)
+    expect(await s.request('GET', '/api/auth/me', { cookie: staff })).toMatchObject(unwritable)
+  })
 
   it('previews without changing anything', async () => {
     const res = await s.request('POST', '/api/transfers/preview', { cookie: staff, body: body(s) })

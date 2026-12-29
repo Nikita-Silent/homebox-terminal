@@ -24,6 +24,11 @@ interface TerminalError {
   message: string
 }
 
+/** SQLITE_READONLY, SQLITE_IOERR, SQLITE_FULL, SQLITE_CANTOPEN: the low byte of the extended code. */
+function isJournalUnwritable(error: unknown) {
+  return [8, 10, 13, 14].includes(((error as { errcode?: number } | null)?.errcode ?? 0) & 0xFF)
+}
+
 /** Stable code and message of a failure, for the UI and for MCP clients. Homebox's own text is never passed on. */
 export function toTerminalError(error: unknown): TerminalError {
   if (error instanceof TransferError) return { code: error.code, message: error.message }
@@ -38,6 +43,7 @@ export function toTerminalError(error: unknown): TerminalError {
     return { code: 'INTERNAL', message: `Homebox отклонил запрос (код ${error.status})` }
   }
   console.error(error)
+  if (isJournalUnwritable(error)) return { code: 'INTERNAL', message: 'Терминал не может записать журнал: проверьте место на диске сервера' }
   return { code: 'INTERNAL', message: 'Внутренняя ошибка сервера' }
 }
 

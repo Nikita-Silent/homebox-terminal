@@ -160,18 +160,28 @@ export function createAuthService(options: AuthServiceOptions) {
     return (q.users.all() as unknown as UserRow[]).filter(r => r.active === 1).map(r => ({ id: r.id, name: r.name }))
   }
 
-  async function signIn(userId: string, pin: string): Promise<SignedIn> {
+  /** The employee as of now, if they may try to sign in. */
+  function requireSignInRow(userId: string) {
     const row = getRow(userId)
     if (!row) throw new TransferError('NOT_FOUND', 'Сотрудник не найден')
     if (row.active !== 1) throw new TransferError('FORBIDDEN', 'Сотрудник отключён. Обратитесь к администратору.')
-
     const locked = lockedMinutesLeft(row)
     if (locked) throw new TransferError('LOCKED', `Вход заблокирован на ${locked} мин. после неверных попыток`)
-    // A lock that has run out starts a fresh count.
-    const failures = row.locked_until ? 0 : row.failed_attempts
+    return row
+  }
 
-    if (!(await verifyPin(pin, row.pin_hash))) {
-      const attempts = failures + 1
+  async function signIn(userId: string, pin: string): Promise<SignedIn> {
+    const checkedHash = requireSignInRow(userId).pin_hash
+    const matches = await verifyPin(pin, checkedHash)
+    // Read anew: other attempts, a lock, a new PIN or a disabled employee may have come during the check. No `await` below.
+    const row = requireSignInRow(userId)
+
+    // The attempt was at the previous PIN: it does not use up the tries of the new one.
+    if (row.pin_hash !== checkedHash) throw new TransferError('WRONG_PIN', 'PIN только что сменили. Введите новый.')
+
+    if (!matches) {
+      // A lock that has run out starts a fresh count.
+      const attempts = (row.locked_until ? 0 : row.failed_attempts) + 1
       if (attempts >= maxAttempts) {
         q.setFailures.run(0, new Date(clock().getTime() + lockMs).toISOString(), row.id)
         throw new TransferError('LOCKED', `Вход заблокирован на ${Math.ceil(lockMs / MINUTE)} мин. после неверных попыток`)

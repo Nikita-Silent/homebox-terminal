@@ -237,6 +237,7 @@ test.describe('MCP', () => {
     expect((await request.get('/.well-known/oauth-protected-resource/mcp')).status()).toBe(404)
 
     // A large body without a declared length: refused, and the terminal lives on.
+    // The connection is closed while the body is still being written, so the client may see that instead of the answer.
     const chunked = await fetch(`${TERMINAL_URL}/mcp`, {
       method: 'POST',
       headers: { ...HTTPS, 'content-type': 'application/json', 'authorization': `Bearer ${token}` },
@@ -247,8 +248,8 @@ test.describe('MCP', () => {
         },
       }),
       duplex: 'half',
-    } as RequestInit)
-    expect(chunked.status).toBe(413)
+    } as RequestInit).then(response => response.status, error => error.cause?.code)
+    expect([413, 'EPIPE', 'ECONNRESET', 'UND_ERR_SOCKET']).toContain(chunked)
     expect(await post({})).toBe(200)
   })
 })

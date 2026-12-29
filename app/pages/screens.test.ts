@@ -10,6 +10,7 @@ import UsersPage from './admin/users.vue'
 import BrowseAll from './browse/all.vue'
 import BrowseIndex from './browse/index.vue'
 import BrowsePlace from './browse/[id].vue'
+import App from '../app.vue'
 import SearchPage from './index.vue'
 import CardPage from './item/[id]/index.vue'
 import ResultPage from './result/[opId].vue'
@@ -67,7 +68,7 @@ describe('search screen', () => {
     await settle(0)
     expect((page.find('#search').element as HTMLInputElement).value).toBe('')
     expect(page.findAll('a[href^="/item/"]')).toHaveLength(0)
-    expect(route().query.q).toBeUndefined()
+    await vi.waitFor(() => expect(route().query.q).toBeUndefined())
   })
 
   it('opens the card for a scanned item and the shelf for a scanned shelf label', async () => {
@@ -122,6 +123,28 @@ describe('item card', () => {
     expect(document.querySelector('[role="dialog"]')).toBeNull()
   })
 
+  it('keeps the focus inside the open photo and gives it back to the picture', async () => {
+    const page = await mountPage(CardPage, { route: `/item/${ID}`, attachTo: document.body })
+    const thumb = page.find('[aria-label="Открыть фото во весь экран"]').element as HTMLElement
+    thumb.focus()
+    thumb.click()
+    await settle(50)
+    const dialog = document.querySelector('[role="dialog"]')!
+    expect(document.activeElement?.textContent).toContain('Закрыть')
+    const tab = (shiftKey: boolean) => document.activeElement!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', shiftKey, bubbles: true, cancelable: true }))
+    // «Закрыть» is the last key: Tab goes round to the first one, and back.
+    tab(false)
+    expect(document.activeElement?.getAttribute('aria-label')).toBe('Увеличить')
+    tab(true)
+    expect(document.activeElement?.textContent).toContain('Закрыть')
+    ;(page.find(`a[href="/item/${ID}/move"]`).element as HTMLElement).focus()
+    expect(dialog.contains(document.activeElement)).toBe(true)
+    ;(document.activeElement as HTMLElement).click()
+    await settle(50)
+    expect(document.querySelector('[role="dialog"]')).toBeNull()
+    expect(document.activeElement).toBe(thumb)
+  })
+
   it('puts the item into the cart once', async () => {
     const page = await mountPage(CardPage, { route: `/item/${ID}` })
     await page.findAll('button').find(b => b.text().includes('В корзину'))!.trigger('click')
@@ -167,8 +190,7 @@ describe('item card', () => {
   it('jumps to the move screen when a shelf is scanned', async () => {
     await mountPage(CardPage, { route: `/item/${ID}` })
     scan('SHELF2')
-    await settle()
-    expect(route().fullPath).toBe(`/item/${ID}/move?to=shelf2`)
+    await vi.waitFor(() => expect(route().fullPath).toBe(`/item/${ID}/move?to=shelf2`))
   })
 
   it('reports an unknown item', async () => {
@@ -177,6 +199,73 @@ describe('item card', () => {
     })
     const page = await mountPage(CardPage, { route: `/item/${ID}` })
     expect(page.text()).toContain('Оборудование не найдено')
+  })
+})
+
+describe('labels scanned one right after another', () => {
+  let lookups: Record<string, PromiseWithResolvers<unknown>>
+  let cards: Record<string, PromiseWithResolvers<void>>
+  const card = (id: string) => ({ items: [item(id)], location: null })
+
+  beforeEach(() => {
+    lookups = { A: Promise.withResolvers(), B: Promise.withResolvers() }
+    cards = { a: Promise.withResolvers(), b: Promise.withResolvers() }
+    registerEndpoint('/api/locations/tree', () => tree)
+    registerEndpoint('/api/items/lookup', event => lookups[String(getQuery(event).code).slice(-1)]!.promise)
+    for (const id of ['a', 'b']) registerEndpoint(`/api/items/${id}`, async () => {
+      await cards[id]!.promise
+      return { ...item(id), serialNumber: '', description: '', locationPath: [] }
+    })
+  })
+
+  /** The whole application, so that one page gives way to another as on the terminal. */
+  async function scanBoth() {
+    const page = await mountPage(App, { route: '/browse' })
+    await vi.waitFor(() => expect(page.text()).toContain('Склад 1'))
+    scan('LABEL-A')
+    lookups.A!.resolve(card('a'))
+    await vi.waitFor(() => expect(route().path).toBe('/item/a'))
+    // The card of A is still loading and the warehouses are on the screen.
+    expect(page.text()).toContain('Склад 1')
+    scan('LABEL-B')
+    return page
+  }
+
+  it.each(['before', 'after'])('opens the last one when its answer comes %s the card of the first', async (when) => {
+    const page = await scanBoth()
+    if (when === 'before') lookups.B!.resolve(card('b'))
+    await settle(100)
+    cards.a!.resolve()
+    if (when === 'after') {
+      await vi.waitFor(() => expect(page.text()).toContain('Item a'))
+      lookups.B!.resolve(card('b'))
+    }
+    cards.b!.resolve()
+    await vi.waitFor(() => expect(page.text()).toContain('Item b'))
+    expect(route().path).toBe('/item/b')
+  })
+
+  it.each(['before', 'after'])('says on the first card that the last one is unknown, answered %s the card', async (when) => {
+    const page = await scanBoth()
+    if (when === 'before') lookups.B!.resolve({ items: [], location: null })
+    await settle(100)
+    cards.a!.resolve()
+    await vi.waitFor(() => expect(page.text()).toContain('Item a'))
+    lookups.B!.resolve({ items: [], location: null })
+    await vi.waitFor(() => expect(page.text()).toContain('Код «LABEL-B» не найден'))
+  })
+
+  it.each(['while the first card loads', 'from the first card'])('opens nothing once the employee has left %s', async (when) => {
+    const page = await scanBoth()
+    if (when === 'from the first card') {
+      cards.a!.resolve()
+      await vi.waitFor(() => expect(page.text()).toContain('Item a'))
+    }
+    await useRouter().push('/')
+    await vi.waitFor(() => expect(page.find('#search').exists()).toBe(true))
+    lookups.B!.resolve(card('b'))
+    await settle(200)
+    expect(route().path).toBe('/')
   })
 })
 

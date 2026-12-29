@@ -26,7 +26,7 @@ export function useCart() {
     if (lines.value.some(line => line.item.id === item.id)) return 'exists'
     if (lines.value.length >= CART_LIMIT) return 'full'
     // Quantity-tracked records start at 1 piece: taking everything must be a deliberate choice.
-    lines.value = [...lines.value, { item, quantity: item.quantity > 1 ? 1 : item.quantity }]
+    lines.value = [...lines.value, { item, quantity: keepChosen(1, item.quantity) }]
     return 'added'
   }
 

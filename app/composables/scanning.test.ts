@@ -112,6 +112,35 @@ describe('useBrowseScanner', () => {
     wrapper.unmount()
   })
 
+  it.each(['answers', 'fails'])('opens the label scanned last when the first one %s later', async (how) => {
+    let release = () => {}
+    const wait = new Promise<void>((resolve) => { release = resolve })
+    registerEndpoint('/api/items/lookup', async (event) => {
+      const code = String(getQuery(event).code)
+      if (code === 'SECOND') return { items: [], location: { id: 'second', name: 'Вторая' } }
+      await wait
+      if (how === 'fails') throw createError({ statusCode: 503, data: { code: 'HOMEBOX_UNAVAILABLE', message: 'Homebox недоступен' } })
+      return { items: [], location: { id: 'first', name: 'Первая' } }
+    })
+    const onUnknown = vi.fn()
+    const wrapper = await mountSuspended(defineComponent({
+      setup() {
+        useBrowseScanner(onUnknown)
+        return () => h('div')
+      },
+    }))
+    for (const code of ['FIRST', 'SECOND']) {
+      type(code)
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter' }))
+    }
+    await vi.waitFor(() => expect(useRouter().currentRoute.value.path).toBe('/browse/second'))
+    release()
+    await new Promise(resolve => setTimeout(resolve, 100))
+    expect(useRouter().currentRoute.value.path).toBe('/browse/second')
+    expect(onUnknown).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
   it('reports lookup failures instead of navigating', async () => {
     registerEndpoint('/api/items/lookup', () => {
       throw createError({ statusCode: 503, data: { code: 'HOMEBOX_UNAVAILABLE', message: 'Homebox недоступен' } })

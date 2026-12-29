@@ -99,20 +99,26 @@ function findLocation(locationId: string): PickedLocation | null {
 /** What the employee sees must be what Homebox has now: re-read every item when the cart opens. */
 async function refreshItems(open = lines.value.filter(line => !line.sent)) {
   const vanished: CartLine[] = []
-  await Promise.all(open.map(async (line) => {
-    try {
-      const fresh = await $fetch<ItemDetail>(`/api/items/${line.item.id}`)
-      line.item = fresh
-      if (line.quantity > fresh.quantity) line.quantity = Math.max(1, fresh.quantity)
-      if (fresh.quantity <= 1) line.quantity = fresh.quantity
-    }
-    catch (e) {
-      if (toApiError(e).code === 'NOT_FOUND') vanished.push(line)
+  const queue = [...open]
+  // Three at a time, two Homebox requests each: thirty at once, as HTTP/2 lets them go, take Homebox three times longer.
+  await Promise.all([1, 2, 3].map(async () => {
+    for (let line; !gone() && !moving.value && (line = queue.shift());) {
+      try {
+        const fresh = await $fetch<ItemDetail>(`/api/items/${line.item.id}`)
+        if (moving.value || line.sent) continue
+        line.item = fresh
+        line.quantity = keepChosen(line.quantity, fresh.quantity)
+      }
+      catch (e) {
+        if (toApiError(e).code === 'NOT_FOUND') vanished.push(line)
+      }
     }
   }))
-  if (vanished.length && !gone()) {
-    for (const line of vanished) forget(line.item.id)
-    notice.value = `Убрано из корзины, в Homebox больше нет: ${vanished.map(line => line.item.name).join(', ')}`
+  // A move takes records out of Homebox by itself: what it does to its lines is for its own answers to tell.
+  const removed = vanished.filter(line => !moving.value && !line.sent)
+  if (removed.length && !gone()) {
+    for (const line of removed) forget(line.item.id)
+    notice.value = `Убрано из корзины, в Homebox больше нет: ${removed.map(line => line.item.name).join(', ')}`
   }
 }
 onMounted(() => refreshItems())
@@ -179,14 +185,9 @@ async function previewAll(open = lines.value.filter(line => !line.sent)) {
   if (moving.value) return
   const seq = ++previewSeq
   const place = target.value
-  for (const line of open) {
-    const s = lineState(line.item.id)
-    s.preview = null
-    s.error = null
-  }
-  if (!place || !open.length) return
   const states = open.map(line => lineState(line.item.id))
-  for (const s of states) s.loading = true
+  for (const s of states) Object.assign(s, { preview: null, error: null, loading: !!place })
+  if (!place || !open.length) return
   try {
     const checks = await $fetch<TransferCheck[]>('/api/transfers/previews', {
       method: 'POST',
@@ -220,21 +221,31 @@ async function previewAll(open = lines.value.filter(line => !line.sent)) {
 
 /** «Подождите и повторите»: an earlier operation on the record ends by itself, and its line is checked again. */
 async function recheckBusy() {
-  const open = lines.value.filter(line => !line.sent)
-  if (moving.value || open.some(line => lineState(line.item.id).loading)) return
-  const busy = open.filter(line => lineState(line.item.id).error?.code === 'BUSY')
-  if (!busy.length) return
-  await refreshItems(busy)
+  // Asked anew after the reading: lines may have left the cart or come into it.
+  const busy = () => lines.value.filter(line => !line.sent && lineState(line.item.id).error?.code === 'BUSY')
+  const checkRuns = () => lines.value.some(line => lineState(line.item.id).loading)
+  if (moving.value || checkRuns()) return
+  await refreshItems(busy())
   // A check of the whole cart has started meanwhile and covers these lines: a new one would discard it half-way.
-  if (open.some(line => lineState(line.item.id).loading)) return
-  await previewAll(busy)
+  if (checkRuns()) return
+  await previewAll(busy())
+}
+
+/** The answers on the screen are about the previous shelf or quantity: the lines are «being checked» until the new ones. */
+function awaitPreview() {
+  if (!target.value || moving.value) return
+  previewSeq++
+  for (const line of lines.value) if (!line.sent) Object.assign(lineState(line.item.id), { preview: null, error: null, loading: true })
 }
 
 const debouncedPreview = useDebounceFn(() => previewAll(), 250)
 watch(
   // One string: an array would be new, hence «changed», every time an item is read again.
   () => [target.value?.id, ...lines.value.map(l => `${l.item.id}:${l.quantity}:${l.item.quantity}:${l.item.location?.id}`)].join(),
-  () => debouncedPreview(),
+  () => {
+    awaitPreview()
+    debouncedPreview()
+  },
 )
 
 function chooseTarget(place: PickedLocation) {
@@ -253,7 +264,8 @@ function outcome(line: CartLine) {
   return line.quantity < line.item.quantity ? 'Появится новая запись со своим UID' : 'Запись переедет целиком'
 }
 
-const pieces = computed(() => lines.value.reduce((sum, line) => sum + line.quantity, 0))
+// Rounded: fractions add up to 3.3000000000000003.
+const pieces = computed(() => Number(lines.value.reduce((sum, line) => sum + line.quantity, 0).toFixed(6)))
 const blocked = computed(() => lines.value.filter((line) => {
   const s = lineState(line.item.id)
   if (line.sent) return !s.missing
@@ -293,21 +305,26 @@ async function moveAll() {
   finished.value = []
   failures.value = []
 
-  for (const line of [...lines.value]) {
-    const s = lineState(line.item.id)
-    s.moving = true
-    s.missing = false
-    line.sent ??= {
+  // Taken before the first request: a line may still be read again meanwhile, but only what was confirmed is sent.
+  const confirmed = lines.value.map(line => ({
+    line,
+    body: line.sent ?? {
       opId: uuidV4(),
       itemId: line.item.id,
       targetLocationId: place.id,
       quantity: line.quantity,
       expectedQuantity: line.item.quantity,
       expectedLocationId: line.item.location?.id ?? null,
-      mergeIntoId: s.mergeIntoId,
-    }
+      mergeIntoId: lineState(line.item.id).mergeIntoId,
+    },
+  }))
+  for (const { line, body } of confirmed) {
+    const s = lineState(line.item.id)
+    s.moving = true
+    s.missing = false
+    line.sent = body
     try {
-      const result = await sendTransfer(line.sent)
+      const result = await sendTransfer(body)
       if (gone()) return
       settle(line, result)
     }
@@ -327,6 +344,8 @@ async function moveAll() {
   }
 
   moving.value = false
+  // Another shelf may have been scanned during the run.
+  awaitPreview()
   undo.value = null
   const done = finished.value
   if (done.length) remember({ id: place.id, name: place.name, path: place.path })
@@ -572,7 +591,7 @@ const finishedGroups = computed(() => FINISHED
           </div>
           <!-- The quantity is the row's own key: the stepper opens under it only when needed. -->
           <button
-            v-if="line.item.quantity > 1"
+            v-if="canSplit(line.item.quantity)"
             type="button"
             class="flex w-28 shrink-0 flex-col items-center justify-center border-l-[3px] border-ink px-2 hover:bg-wash active:bg-ink active:text-paper disabled:cursor-not-allowed sm:w-36"
             :class="editing === line.item.id && 'bg-ink text-paper hover:bg-ink'"
@@ -606,7 +625,7 @@ const finishedGroups = computed(() => FINISHED
         </div>
 
         <div
-          v-if="editing === line.item.id && line.item.quantity > 1 && !line.sent"
+          v-if="editing === line.item.id && canSplit(line.item.quantity) && !line.sent"
           class="rule px-4 py-3 sm:px-5"
         >
           <QuantityStepper

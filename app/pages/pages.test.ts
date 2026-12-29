@@ -87,6 +87,26 @@ describe('sign-in page', () => {
     expect(page.text()).toContain('Кто работает?')
   })
 
+  it('Enter presses a focused button, and sends the PIN from anywhere else', async () => {
+    const page = await mountSuspended(LoginPage, { attachTo: document.body })
+    await page.findAll('li button').at(0)!.trigger('click')
+    for (const digit of '1111') press(digit)
+    await flushPromises()
+    const other = page.findAll('button').find((b: { text: () => string }) => b.text().includes('Другой сотрудник'))!
+    // The browser presses the button by itself unless the key is taken away from it.
+    const enter = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true })
+    other.element.dispatchEvent(enter)
+    await settle(50)
+    expect(enter.defaultPrevented).toBe(false)
+    expect(attempts).toHaveLength(0)
+    document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }))
+    await vi.waitFor(() => expect(attempts).toHaveLength(1))
+    // A tapped digit does not take the focus, so Enter after it still sends.
+    const tap = new MouseEvent('mousedown', { bubbles: true, cancelable: true })
+    page.find('[aria-label="Клавиатура PIN"] button').element.dispatchEvent(tap)
+    expect(tap.defaultPrevented).toBe(true)
+  })
+
   it('explains an automatic sign-out', async () => {
     const idle = await mountSuspended(LoginPage, { route: '/login?reason=idle' })
     expect(idle.text()).toContain('Терминал закрылся после бездействия')
@@ -187,6 +207,44 @@ describe('cart page', () => {
     expect(moveButton(page).attributes('disabled')).toBeUndefined()
   })
 
+  it('takes a fractional quantity as a whole, without offering a part', async () => {
+    registerEndpoint('/api/items/b', () => ({ ...item('b', 2.5), locationPath: [] }))
+    useCart().add(item('b', 2.5))
+    const page = await mountSuspended(CartPage)
+    scan('SHELF2')
+    await settle(500)
+    expect(page.find('[aria-label^="Количество «Item b»"]').exists()).toBe(false)
+    expect(page.text()).toContain('1 поз. · 2.5 шт.')
+    await moveButton(page).trigger('click')
+    await settle()
+    expect(moves).toEqual([expect.objectContaining({ itemId: 'b', quantity: 2.5, expectedQuantity: 2.5 })])
+  })
+
+  it('shows the lines as being checked from the scan to the answer, never as wrong', async () => {
+    useCart().add(item('b', 40))
+    const page = await mountSuspended(CartPage)
+    await settle()
+    const seen = new Set<string>()
+    const watching = new MutationObserver(() => {
+      if (page.text().includes('Проверьте строк')) seen.add('wrong')
+      if (page.text().includes('Проверяем по Homebox')) seen.add('checking')
+    })
+    watching.observe(page.element.parentElement ?? page.element, { subtree: true, childList: true, characterData: true, attributes: true })
+    scan('SHELF2')
+    await settle(500)
+    watching.disconnect()
+    expect([...seen]).toEqual(['checking'])
+    expect(moveButton(page).attributes('disabled')).toBeUndefined()
+
+    // A new quantity is checked anew: the old answer does not let the move start.
+    useCart().lines.value[0]!.quantity = 2
+    await flushPromises()
+    expect(page.text()).toContain('Проверяем по Homebox')
+    expect(moveButton(page).attributes('disabled')).toBeDefined()
+    await settle(500)
+    expect(moveButton(page).attributes('disabled')).toBeUndefined()
+  })
+
   it('waits for a choice where the shelf has several matching records', async () => {
     previews.b = preview('b', {
       kind: 'merge',
@@ -222,6 +280,23 @@ describe('cart page', () => {
     await page.find('[aria-label="Убрать «Item a» из корзины"]').trigger('click')
     await settle()
     expect(moveButton(page).attributes('disabled')).toBeUndefined()
+  })
+
+  it('reads every item anew when it opens, a few at a time', async () => {
+    let running = 0
+    let most = 0
+    for (let i = 0; i < 10; i++) {
+      useCart().add(item(`n${i}`, 5))
+      registerEndpoint(`/api/items/n${i}`, async () => {
+        most = Math.max(most, ++running)
+        await new Promise(resolve => setTimeout(resolve, 5))
+        running--
+        return { ...item(`n${i}`, 7), locationPath: [] }
+      })
+    }
+    await mountSuspended(CartPage)
+    await vi.waitFor(() => expect(useCart().lines.value.map(line => line.item.quantity)).toEqual(Array(10).fill(7)))
+    expect(most).toBe(3)
   })
 
   it('takes back a removal or a clearing with «Вернуть», quantities included', async () => {
@@ -612,6 +687,164 @@ describe('cart page', () => {
     expect(page.find('#line-b').text()).toContain('Появится новая запись')
   }, 10_000)
 
+  it('is not stopped by a busy line that was removed while it was read again', async () => {
+    previews.a = { error: ['BUSY', 'Ещё не закончено'] }
+    useCart().add(item('a'))
+    const page = await mountSuspended(CartPage)
+    scan('SHELF2')
+    await settle(600)
+    let finishReading = () => {}
+    const reading = new Promise<void>((resolve) => { finishReading = resolve })
+    let finishCheck = () => {}
+    const check = new Promise<void>((resolve) => { finishCheck = resolve })
+    let rereads = 0
+    let checks = 0
+    registerEndpoint('/api/items/a', async () => {
+      rereads++
+      await reading
+      return { ...item('a'), locationPath: [] }
+    })
+    answerPreviews(async () => {
+      checks++
+      await check
+      return preview('b')
+    })
+    await vi.waitFor(() => expect(rereads).toBe(1), 4000)
+    await page.find('[aria-label="Убрать «Item a» из корзины"]').trigger('click')
+    useCart().add(item('b', 40))
+    await vi.waitFor(() => expect(checks).toBe(1), 2000)
+    finishReading()
+    await settle(100)
+    finishCheck()
+    await settle(100)
+    expect(page.find('#line-b').text()).toContain('Появится новая запись')
+    expect(moveButton(page).attributes('disabled')).toBeUndefined()
+  }, 10_000)
+
+  it('sends what was confirmed, even when a line is read again during the move', async () => {
+    previews.b = preview('b', { kind: 'merge', mergeCandidates: [item('x', 35)], suggestedMergeIntoId: 'x' })
+    let finishReading = () => {}
+    const reading = new Promise<void>((resolve) => { finishReading = resolve })
+    registerEndpoint('/api/items/b', async () => {
+      await reading
+      return { ...item('b', 2.5, { location: { id: 'room', name: 'Помещение А' } }), locationPath: [] }
+    })
+    let finishFirst = () => {}
+    const first = new Promise<void>((resolve) => { finishFirst = resolve })
+    registerEndpoint('/api/transfers', { method: 'POST', handler: async (event) => {
+      const body = await readBody(event)
+      moves.push(body)
+      if (body.itemId === 'a') await first
+      throw createError({ statusCode: 409, data: { code: 'STALE', message: 'Количество изменилось' } })
+    } })
+    useCart().add(item('a'))
+    useCart().add(item('b', 40))
+    const page = await mountSuspended(CartPage)
+    scan('SHELF2')
+    await settle(500)
+    await moveButton(page).trigger('click')
+    await vi.waitFor(() => expect(moves).toHaveLength(1))
+    finishReading()
+    await settle(100)
+    // Nothing changes under a running move.
+    expect(useCart().lines.value[1]!.item.quantity).toBe(40)
+    finishFirst()
+    await vi.waitFor(() => expect(moves).toHaveLength(2))
+    expect(moves[1]).toMatchObject({ itemId: 'b', quantity: 1, expectedQuantity: 40, expectedLocationId: item('b', 40).location!.id, targetLocationId: 'shelf2', mergeIntoId: 'x' })
+    // Refused as changed, the line stays and is checked anew.
+    await settle(500)
+    expect(useCart().lines.value.map(line => [line.item.id, line.sent])).toContainEqual(['b', undefined])
+  })
+
+  it('stops reading the cart during a move and calls no moved item missing', async () => {
+    const reads: string[] = []
+    let answerReads = () => {}
+    const reading = new Promise<void>((resolve) => { answerReads = resolve })
+    const ids = ['a', 'b', 'c', 'd', 'e']
+    for (const id of ids) {
+      previews[id] = preview(id)
+      useCart().add(item(id))
+      registerEndpoint(`/api/items/${id}`, async () => {
+        reads.push(id)
+        await reading
+        throw createError({ statusCode: 404, data: { code: 'NOT_FOUND', message: 'Не найдено в Homebox' } })
+      })
+    }
+    let finish = () => {}
+    const wait = new Promise<void>((resolve) => { finish = resolve })
+    registerEndpoint('/api/transfers', { method: 'POST', handler: async (event) => {
+      const { opId, itemId } = await readBody(event)
+      moves.push(itemId)
+      if (itemId === 'b') await wait
+      return { opId, status: 'done', source: { id: itemId, name: `Item ${itemId}` }, target: { location: shelf2 } }
+    } })
+    const page = await mountSuspended(CartPage)
+    scan('SHELF2')
+    await settle(500)
+    await moveButton(page).trigger('click')
+    await vi.waitFor(() => expect(moves).toEqual(['a', 'b']))
+    answerReads()
+    await settle(200)
+    expect(reads).toEqual(['a', 'b', 'c'])
+    expect(useCart().lines.value.map(line => line.item.id)).toEqual(['b', 'c', 'd', 'e'])
+    expect(page.text()).not.toContain('в Homebox больше нет')
+    finish()
+    await vi.waitFor(() => expect(moves).toEqual(ids))
+    await settle(200)
+    expect(page.text()).not.toContain('в Homebox больше нет')
+  })
+
+  it('keeps a line whose answer was lost, even when its record is no longer found', async () => {
+    let answerRead = () => {}
+    const reading = new Promise<void>((resolve) => { answerRead = resolve })
+    registerEndpoint('/api/items/a', async () => {
+      await reading
+      throw createError({ statusCode: 404, data: { code: 'NOT_FOUND', message: 'Не найдено в Homebox' } })
+    })
+    useCart().add(item('a'))
+    const page = await mountSuspended(CartPage)
+    await settle(0)
+    useCart().lines.value[0]!.sent = { opId: 'op', itemId: 'a', targetLocationId: 'shelf2', quantity: 1, expectedQuantity: 1, expectedLocationId: 'shelf', mergeIntoId: null }
+    answerRead()
+    await settle(200)
+    expect(useCart().has('a')).toBe(true)
+    expect(page.text()).not.toContain('в Homebox больше нет')
+  })
+
+  it('checks what stayed against the shelf scanned during the move before it can be sent', async () => {
+    let refuse = () => {}
+    const wait = new Promise<void>((resolve) => { refuse = resolve })
+    registerEndpoint('/api/transfers', { method: 'POST', handler: async (event) => {
+      moves.push(await readBody(event))
+      await wait
+      throw createError({ statusCode: 409, data: { code: 'STALE', message: 'Количество изменилось' } })
+    } })
+    registerEndpoint('/api/items/lookup', event => ({ items: [], location: getQuery(event).code === 'SHELF1' ? { id: 'shelf', name: 'Полка 01' } : shelf2 }))
+    useCart().add(item('b', 40))
+    const page = await mountSuspended(CartPage)
+    scan('SHELF2')
+    await settle(500)
+    await moveButton(page).trigger('click')
+    await vi.waitFor(() => expect(moves).toHaveLength(1))
+    scan('SHELF1')
+    await settle(300)
+    // The cart is read again after the run; until then the answers are about the previous shelf.
+    let answerRead = () => {}
+    const reading = new Promise<void>((resolve) => { answerRead = resolve })
+    registerEndpoint('/api/items/b', async () => {
+      await reading
+      return { ...item('b', 40), locationPath: [] }
+    })
+    refuse()
+    await settle(200)
+    expect(useCart().lines.value[0]!.sent).toBeUndefined()
+    expect(moveButton(page).attributes('disabled')).toBeDefined()
+    expect(page.text()).toContain('Проверяем по Homebox')
+    answerRead()
+    await settle(500)
+    expect(moveButton(page).attributes('disabled')).toBeUndefined()
+  })
+
   it('checks a line again when the item turns out to lie elsewhere', async () => {
     const asked: (string | null)[] = []
     registerEndpoint('/api/items/a', async () => {
@@ -935,6 +1168,18 @@ describe('move page choices', () => {
     await settle()
     expect(posted).toEqual([expect.objectContaining({ mergeIntoId: 'm2', quantity: 2, targetLocationId: 'shelf2' })])
     expect(useRouter().currentRoute.value.path).toBe(`/result/${posted[0]!.opId}`)
+  })
+
+  it('takes a fractional quantity as a whole, without offering a part', async () => {
+    registerEndpoint(`/api/items/${ITEM}`, () => ({ ...item(ITEM, 2.5), locationPath: [] }))
+    registerEndpoint('/api/transfers/preview', { method: 'POST', handler: async event =>
+      ({ kind: 'whole', quantity: (await readBody(event)).quantity, suggestedMergeIntoId: null, mergeCandidates: [] }) })
+    const page = await mountSuspended(MovePage, { route: `/item/${ITEM}/move?to=shelf2` })
+    await settle(500)
+    expect(page.find('[aria-label="Больше"]').exists()).toBe(false)
+    await page.findAll('button').find((b: { text: () => string }) => b.text().includes('Подтвердить'))!.trigger('click')
+    await settle()
+    expect(posted).toEqual([expect.objectContaining({ quantity: 2.5, expectedQuantity: 2.5 })])
   })
 
   it('can write the quantity as a separate record instead', async () => {

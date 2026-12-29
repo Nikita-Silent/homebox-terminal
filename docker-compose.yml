@@ -9,6 +9,13 @@ services:
       NUXT_JOURNAL_PATH: /data/journal.sqlite
     volumes:
       - journal:/data
+    # Any answer means the process is alive: an unreachable Homebox does not count, nor does a 422 for a host outside
+    # NUXT_ALLOWED_HOSTS. The timeout outlasts the 15 s the terminal itself waits for a hung Homebox.
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/api/health').then(r => process.exit(r.status < 500 ? 0 : 1), () => process.exit(1))"]
+      interval: 30s
+      timeout: 40s
+      start_period: 20s
 
 volumes:
   journal:

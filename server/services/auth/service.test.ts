@@ -2,8 +2,14 @@ import { DatabaseSync } from 'node:sqlite'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { verifyPin } from './pin'
 import { createAuthService } from './service'
+
+vi.mock('./pin', async (original) => {
+  const pin = await original<typeof import('./pin')>()
+  return { ...pin, verifyPin: vi.fn(pin.verifyPin) }
+})
 
 let now: Date
 let auth: ReturnType<typeof createAuthService>
@@ -157,6 +163,38 @@ describe('lockout', () => {
     minutes(4)
     await expect(auth.signIn(user.id, '4826')).rejects.toThrow('заблокирован на 1 мин.')
     minutes(1)
+    await expect(auth.signIn(user.id, '0000')).rejects.toThrow('Осталось попыток: 4')
+  })
+
+  it('counts every attempt of a burst, and the right PIN among them does not get in', async () => {
+    const user = await auth.createUser({ name: 'Анна', pin: '4826', role: 'staff' })
+    const pins = Array.from({ length: 20 }, (_, i) => (i === 12 ? '4826' : String(5000 + i)))
+    const results = await Promise.allSettled(pins.map(pin => auth.signIn(user.id, pin)))
+    const codes = results.map(r => (r.status === 'rejected' ? r.reason.code : 'IN'))
+    expect(codes.filter(code => code === 'WRONG_PIN')).toHaveLength(4)
+    expect(codes.filter(code => code === 'LOCKED')).toHaveLength(16)
+    await expect(auth.signIn(user.id, '4826')).rejects.toMatchObject({ code: 'LOCKED' })
+  })
+
+  it.each([
+    ['disabled', 'FORBIDDEN', (id: string) => auth.updateUser(id, { active: false })],
+    ['given a new PIN', 'WRONG_PIN', (id: string) => auth.updateUser(id, { pin: '5093' })],
+  ])('gives no session to an employee %s while the PIN is checked', async (_, code, change) => {
+    const user = await auth.createUser({ name: 'Анна', pin: '4826', role: 'staff' })
+    vi.mocked(verifyPin).mockImplementationOnce(async () => {
+      await change(user.id)
+      return true
+    })
+    await expect(auth.signIn(user.id, '4826')).rejects.toMatchObject({ code })
+  })
+
+  it.each([true, false])('an attempt at the previous PIN does not use up the tries of the new one (it matched: %s)', async (matched) => {
+    const user = await auth.createUser({ name: 'Анна', pin: '4826', role: 'staff' })
+    vi.mocked(verifyPin).mockImplementationOnce(async () => {
+      await auth.updateUser(user.id, { pin: '5093' })
+      return matched
+    })
+    await expect(auth.signIn(user.id, '4826')).rejects.toThrow('PIN только что сменили')
     await expect(auth.signIn(user.id, '0000')).rejects.toThrow('Осталось попыток: 4')
   })
 

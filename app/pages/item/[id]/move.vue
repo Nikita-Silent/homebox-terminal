@@ -61,8 +61,7 @@ function findLocation(locationId: string): PickedLocation | null {
 }
 
 watch(item, (value) => {
-  if (value && quantity.value > value.quantity) quantity.value = Math.max(1, value.quantity)
-  if (value && value.quantity <= 1) quantity.value = value.quantity
+  if (value) quantity.value = keepChosen(quantity.value, value.quantity)
 }, { immediate: true })
 
 if (sent.value) quantity.value = sent.value.quantity
@@ -228,32 +227,22 @@ useIntervalFn(() => {
   if (!sent.value && previewError.value?.code === 'BUSY') refreshItem()
 }, 3000)
 
-let scanSeq = 0
-// A place chosen by hand is newer than every scan still being looked up.
-watch(target, () => { scanSeq++ }, { flush: 'sync' })
 /** Scanner on this screen: a shelf label picks the target, an item label opens that item. */
-useScanner(async (code) => {
-  const seq = ++scanSeq
-  notice.value = null
-  try {
-    const found = await lookupCode(code)
-    // Answers may come out of order: only the label scanned last counts.
-    if (seq !== scanSeq) return
+const { cancel: cancelScan } = useLookupScanner({
+  scan: () => { notice.value = null },
+  found: (found, code) => {
     if (found.location) {
       const location = findLocation(found.location.id)
       if (location) chooseTarget(location)
       return
     }
-    if (found.items.length === 1 && found.items[0]!.id !== id.value) {
-      await navigateTo(`/item/${found.items[0]!.id}`)
-      return
-    }
+    if (found.items.length === 1 && found.items[0]!.id !== id.value) return `/item/${found.items[0]!.id}`
     notice.value = `Код «${code}» — это не этикетка полки`
-  }
-  catch (e) {
-    if (seq === scanSeq) notice.value = toApiError(e).message
-  }
+  },
+  failed: (message) => { notice.value = message },
 })
+// A place chosen by hand is newer than a scan still being looked up.
+watch(target, cancelScan, { flush: 'sync' })
 </script>
 
 <template>
@@ -311,7 +300,7 @@ useScanner(async (code) => {
       />
 
       <section
-        v-if="item.quantity > 1"
+        v-if="canSplit(item.quantity)"
         :inert="!!sent"
         aria-labelledby="qty-heading"
         class="flex flex-col gap-3"

@@ -4,7 +4,7 @@ import { TransferError } from '../services/transfers/types'
 const PUBLIC = new Set(['/api/health', '/api/auth/users', '/api/auth/login', '/api/auth/logout'])
 
 /** Every other API route acts on behalf of a signed-in employee; `/api/admin/*` needs an admin. */
-export default defineEventHandler((event) => {
+export default defineTerminalHandler(async (event) => {
   const path = event.path.split('?')[0]!
   if (!path.startsWith('/api/') || PUBLIC.has(path)) return
 
