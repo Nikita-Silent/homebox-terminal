@@ -46,6 +46,10 @@ export interface StepState {
   status: 'pending' | 'sent' | 'done'
   before?: number
   after?: number
+  /** `copy`: when the request was last really sent. Absent in records made before it was kept. */
+  sentAt?: string
+  /** `copy`: Homebox answered 500, so the request is over and not still running. */
+  answered?: boolean
 }
 
 /** Names captured when the operation was accepted, so results can be shown without extra requests. */
@@ -78,6 +82,8 @@ export interface TransferRecord {
   result: TransferResult | null
   message: string | null
   attempts: number
+  /** Consecutive 500 answers while the server finishes the operation in the background. */
+  serverErrors?: number
   createdAt: string
   updatedAt: string
 }

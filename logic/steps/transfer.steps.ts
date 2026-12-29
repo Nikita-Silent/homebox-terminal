@@ -25,6 +25,8 @@ export interface World {
   lastInput: TransferInput | null
   /** Id of the record that was moved, captured before the transfer (it may be deleted by a merge). */
   movedId: string | null
+  /** A copy request Homebox has received but not executed yet. */
+  lateCopy: (() => Promise<unknown>) | null
 }
 
 export const w = (state: unknown) => state as World
@@ -42,6 +44,7 @@ Before(async (state) => {
   s.error = null
   s.lastInput = null
   s.movedId = null
+  s.lateCopy = null
 })
 
 After(async (state) => {
@@ -148,10 +151,40 @@ Given('в Homebox у {string} на полке {string} стало {int} шт.', 
   theRecord(w(state), name, shelf).quantity = qty
 })
 
+Given('внутри {string} на полке {string} лежит {string} {int} шт.', (state, box: string, shelf: string, name: string, qty: number) => {
+  const s = w(state)
+  s.hb.addItem(`item-${++s.seq}`, name, theRecord(s, box, shelf).id, { quantity: qty })
+})
+
+Given('в Homebox {string} с полки {string} отправили в архив', (state, name: string, shelf: string) => {
+  theRecord(w(state), name, shelf).archived = true
+})
+
+Given('в Homebox {string} с полки {string} переложили на полку {string}', async (state, name: string, from: string, to: string) => {
+  const s = w(state)
+  await s.hb.port.patchEntity({ id: theRecord(s, name, from).id, parentId: ensureShelf(s, to) })
+})
+
+Given('Homebox выполнит запрос на копию с опозданием', (state) => {
+  const s = w(state)
+  let caught = false
+  s.hb.setFault((method, args, when) => {
+    if (caught || method !== 'duplicateEntity' || when !== 'before') return
+    caught = true
+    s.lateCopy = () => s.hb.port.duplicateEntity(...args as Parameters<typeof s.hb.port.duplicateEntity>)
+    throw new HomeboxError(0, 'ответа нет')
+  })
+})
+
+When('Homebox выполнил запоздавший запрос', async (state) => {
+  await w(state).lateCopy!()
+})
+
 Given('связь с Homebox оборвётся после шага {string}', (state, step: string) => {
   const s = w(state)
   const methods: Record<string, { method: string, match?: (args: unknown[]) => boolean }> = {
     'создание копии': { method: 'duplicateEntity' },
+    'перемещение записи': { method: 'patchEntity', match: ([p]) => (p as { parentId?: string }).parentId !== undefined },
     'добавление на целевую полку': {
       method: 'patchEntity',
       match: ([p]) => (p as { id: string }).id !== s.movedId && (p as { quantity?: number }).quantity !== undefined,

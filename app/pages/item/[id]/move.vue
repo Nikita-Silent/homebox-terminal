@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import type { ItemDetail, LocationNode, TransferInput, TransferPreview, TransferResult } from '#shared/types/terminal'
+import type { ItemDetail, LocationNode, TransferPreview, TransferResult } from '#shared/types/terminal'
 import type { PickedLocation } from '~/components/LocationPicker.vue'
 import { ArrowDown, ArrowRight, Check, RefreshCw, ScanBarcode } from '@lucide/vue'
 
@@ -12,6 +12,7 @@ const [{ data: item, error: itemError, refresh: refreshItem }, { data: tree, err
 ])
 
 const { recent, remember } = useRecentLocations()
+const cart = useCart()
 
 const target = ref<PickedLocation | null>(null)
 const quantity = ref(1)
@@ -24,8 +25,19 @@ const previewLoading = ref(false)
 const submitting = ref(false)
 const submitError = ref<ApiError | null>(null)
 const notice = ref<string | null>(null)
-/** Kept across retries of the same confirmation, so a lost response never moves things twice. */
-let opId: string | null = null
+/**
+ * Sent, and the answer has not come yet: until it is known, this very request is the only one to repeat.
+ * Kept in the employee's cart, so it outlives a reload, a sign-out and leaving this screen.
+ */
+const sent = computed(() => cart.lines.value.find(line => line.item.id === id.value)?.sent ?? null)
+/** The record was waiting in the cart before this move: its line stays there afterwards. */
+let inCart = false
+let left = false
+onBeforeUnmount(() => {
+  left = true
+})
+/** The answer was lost and the server says it has no such operation. */
+const missing = ref(false)
 
 function reload() {
   return Promise.all([itemError.value && refreshItem(), treeError.value && refreshTree()])
@@ -53,12 +65,14 @@ watch(item, (value) => {
   if (value && value.quantity <= 1) quantity.value = value.quantity
 }, { immediate: true })
 
+if (sent.value) quantity.value = sent.value.quantity
 watch(tree, () => {
-  const to = typeof route.query.to === 'string' ? route.query.to : null
+  const to = sent.value ? sent.value.targetLocationId : typeof route.query.to === 'string' ? route.query.to : null
   if (to && !target.value) target.value = findLocation(to)
 }, { immediate: true })
 
 function chooseTarget(location: PickedLocation) {
+  if (sent.value) return
   notice.value = null
   if (location.id === currentId.value) {
     notice.value = `Оборудование уже лежит в «${location.name}». Выберите другое место.`
@@ -101,10 +115,7 @@ async function loadPreview() {
 }
 
 const debouncedPreview = useDebounceFn(loadPreview, 200)
-watch([target, quantity, item], () => {
-  opId = null
-  debouncedPreview()
-}, { immediate: true })
+watch([target, quantity, item], () => debouncedPreview(), { immediate: true })
 // A rejected move refreshes the card (and the preview); its reason must stay until the employee changes the move.
 watch([target, quantity], () => {
   submitError.value = null
@@ -139,39 +150,83 @@ const outcome = computed(() => {
   return { title: 'Запись переедет целиком', detail: 'UID, история и фото остаются при ней.' }
 })
 
-const canConfirm = computed(() => !!preview.value && mergeDecided.value && !previewLoading.value && !submitting.value)
+const canConfirm = computed(() => sent.value ? missing.value && !submitting.value : !!preview.value && mergeDecided.value && !previewLoading.value && !submitting.value)
 
 async function confirm() {
   if (!canConfirm.value || !item.value || !target.value) return
   submitting.value = true
   submitError.value = null
-  opId ??= uuidV4()
-  const body: TransferInput = {
-    opId,
-    itemId: item.value.id,
-    targetLocationId: target.value.id,
-    quantity: quantity.value,
-    expectedQuantity: item.value.quantity,
-    expectedLocationId: currentId.value,
-    mergeIntoId: mergeIntoId.value,
+  missing.value = false
+  if (!sent.value) {
+    inCart = cart.has(item.value.id)
+    cart.markSent(item.value, {
+      opId: uuidV4(),
+      itemId: item.value.id,
+      targetLocationId: target.value.id,
+      quantity: quantity.value,
+      expectedQuantity: item.value.quantity,
+      expectedLocationId: currentId.value,
+      mergeIntoId: mergeIntoId.value,
+    })
   }
+  const body = sent.value!
   try {
-    const result = await $fetch<TransferResult>('/api/transfers', { method: 'POST', body })
-    useState<TransferResult | null>(`transfer:${result.opId}`).value = result
-    if (result.status !== 'failed') remember({ id: target.value.id, name: target.value.name, path: target.value.path })
-    await navigateTo(`/result/${result.opId}`)
+    await finish(await sendTransfer(body))
   }
   catch (e) {
     const err = toApiError(e)
+    if (err.code === 'NETWORK' || gone(body.opId)) return
     submitError.value = err
     // A definite rejection means nothing changed: the next attempt is a new operation.
-    if (err.code !== 'NETWORK') opId = null
+    forget()
     if (err.code === 'STALE') await refreshItem()
   }
   finally {
     submitting.value = false
   }
 }
+
+/** The employee has left this screen or signed out: the move stays in their cart, which tells how it ended. */
+const gone = (opId: string) => left || sent.value?.opId !== opId
+
+function forget() {
+  const line = cart.lines.value.find(line => line.item.id === id.value)
+  if (inCart && line) line.sent = undefined
+  else cart.remove(id.value)
+}
+
+async function finish(result: TransferResult) {
+  if (gone(result.opId)) return
+  // No second press while the result opens.
+  submitting.value = true
+  useState<TransferResult | null>(`transfer:${result.opId}`).value = result
+  if (target.value && result.status !== 'failed') remember({ id: target.value.id, name: target.value.name, path: target.value.path })
+  forget()
+  await navigateTo(`/result/${result.opId}`)
+}
+
+let checking = false
+async function checkSent() {
+  if (!sent.value || missing.value || submitting.value || checking) return
+  checking = true
+  try {
+    const result = await findTransfer(sent.value.opId)
+    if (result) await finish(result)
+    else missing.value = true
+  }
+  catch {
+    // The server cannot be asked yet; the next tick tries again.
+  }
+  finally {
+    checking = false
+  }
+}
+onMounted(checkSent)
+useIntervalFn(() => {
+  checkSent()
+  // The earlier operation on this record ends by itself and changes it: read it anew, the preview follows.
+  if (!sent.value && previewError.value?.code === 'BUSY') refreshItem()
+}, 3000)
 
 /** Scanner on this screen: a shelf label picks the target, an item label opens that item. */
 useScanner(async (code) => {
@@ -251,6 +306,7 @@ useScanner(async (code) => {
 
       <section
         v-if="item.quantity > 1"
+        :inert="!!sent"
         aria-labelledby="qty-heading"
         class="flex flex-col gap-3"
       >
@@ -267,6 +323,7 @@ useScanner(async (code) => {
       </section>
 
       <section
+        :inert="!!sent"
         aria-labelledby="where-heading"
         class="flex flex-col gap-3"
       >
@@ -315,6 +372,7 @@ useScanner(async (code) => {
       <section
         v-if="preview?.mergeCandidates.length"
         ref="mergeSection"
+        :inert="!!sent"
         aria-labelledby="merge-heading"
         class="flex scroll-mt-24 flex-col gap-3"
       >
@@ -437,7 +495,12 @@ useScanner(async (code) => {
           </p>
         </template>
         <StatusStrip
-          v-if="previewError || submitError"
+          v-if="sent && !submitting"
+          class="mt-3"
+          v-bind="unknownOutcome(sent.quantity, target?.name, missing, 'Повторить')"
+        />
+        <StatusStrip
+          v-else-if="previewError || submitError"
           class="mt-3"
           kind="error"
           :message="(submitError ?? previewError)!.message"
@@ -450,12 +513,12 @@ useScanner(async (code) => {
             @click="confirm"
           >
             <OrbLoader
-              v-if="submitting"
+              v-if="submitting || (sent && !missing)"
               :size="28"
               label="Загрузка"
             />
             <Check v-else />
-            {{ submitting ? 'Перемещаем…' : submitError?.code === 'NETWORK' ? 'Повторить' : 'Подтвердить' }}
+            {{ submitting ? 'Перемещаем…' : !sent ? 'Подтвердить' : missing ? 'Повторить' : 'Проверяем…' }}
           </Button>
         </template>
       </ConfirmBar>

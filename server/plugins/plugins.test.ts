@@ -1,5 +1,9 @@
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
+import { createHomeboxClient } from '../homebox/client'
 import { createAuthService } from '../services/auth/service'
+import { createFakeHomebox } from '../services/transfers/fake-homebox'
+import { createSqliteJournal } from '../services/transfers/journal'
+import { createTransferService } from '../services/transfers/service'
 import { installNitroGlobals } from '../test/nitro'
 
 type Plugin = (nitro?: unknown) => void | Promise<void>
@@ -83,6 +87,49 @@ describe('transfers-resume', () => {
     ;(await plugin('transfers-resume'))()
     await vi.advanceTimersByTimeAsync(1_000)
     expect(warn).toHaveBeenCalledWith('[transfers] resume failed:', 'Homebox down')
+  })
+})
+
+describe('Homebox\'s own text in transfers', () => {
+  const unreadable = () => new Response('SECRET-TEXT hb_KEY')
+  const cutOff = () => new Response('{"name":"SECRET-TEXT hb_KEY","quan')
+  const answers = (status: number) => () => Response.json({ error: 'SECRET-TEXT hb_KEY' }, { status, statusText: 'SECRET-TEXT' })
+
+  it.each([
+    ['an unreadable answer', unreadable, 'pending', unreadable, 'pending'],
+    ['an answer that was cut off', cutOff, 'pending', cutOff, 'pending'],
+    ['a refusal', answers(422), 'failed', answers(422), null],
+    ['a refusal after a lost answer', cutOff, 'pending', answers(422), 'needs_attention'],
+    ['500 every time', answers(500), 'pending', answers(500), 'needs_attention'],
+  ])('%s: neither the result, the journal nor the log has it', async (_, first, status, then, resumed) => {
+    vi.useFakeTimers()
+    const hb = createFakeHomebox()
+    hb.addLocation('a', 'Полка А')
+    hb.addLocation('b', 'Полка Б')
+    hb.addItem('item', 'Роутер', 'a', { quantity: 1 })
+    const journal = createSqliteJournal(':memory:')
+    let respond = first
+    // Only the write goes through the real client: that is the answer under test.
+    const { patchEntity } = createHomeboxClient({ baseUrl: 'http://hb', token: 'hb_KEY', fetch: async () => respond() })
+    const service = createTransferService({ homebox: { ...hb.port, patchEntity }, journal })
+    vi.stubGlobal('useTransferService', () => service)
+    const logs = (['info', 'warn', 'error', 'log'] as const).map(level => vi.spyOn(console, level).mockImplementation(() => {}))
+
+    const running = service.execute({
+      opId: 'op', itemId: 'item', targetLocationId: 'b', quantity: 1, expectedQuantity: 1, expectedLocationId: 'a', mergeIntoId: null,
+    }, { id: 'u', name: 'Иван' })
+    await vi.advanceTimersByTimeAsync(5_000)
+    const result = await running
+    expect(result.status).toBe(status)
+
+    respond = then
+    ;(await plugin('transfers-resume'))()
+    await vi.advanceTimersByTimeAsync(5 * 30_000)
+    expect(journal.get('op')!.status).toBe(resumed ?? status)
+    const logged = JSON.stringify(logs.flatMap(log => log.mock.calls))
+    if (resumed) expect(logged).toContain(`[transfers] resumed op: ${resumed}`)
+    expect(`${JSON.stringify(result)}${JSON.stringify(journal.get('op'))}${logged}`).not.toMatch(/SECRET-TEXT|hb_KEY/)
+    journal.close()
   })
 })
 

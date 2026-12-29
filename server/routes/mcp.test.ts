@@ -433,6 +433,37 @@ describe('secrets', () => {
   })
 })
 
+describe('an answer of Homebox that cannot be read', () => {
+  it.each([
+    ['not JSON', () => new Response('SECRET-TEXT hb_KEY')],
+    ['cut off JSON', () => new Response('{"name":"SECRET-TEXT hb_KEY","quan')],
+    ['a connection lost halfway', () => new Response(new ReadableStream({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode('{"name":"SECRET-TEXT hb_KEY'))
+      },
+      pull(controller) {
+        controller.error(new Error('SECRET-TEXT'))
+      },
+    }))],
+    ['a 404 of a proxy', () => new Response('SECRET-TEXT hb_KEY', { status: 404 })],
+  ])('%s: HOMEBOX_UNAVAILABLE, and its text is neither in the answer nor in the log', async (_, respond) => {
+    const { createHomeboxClient } = await import('../homebox/client')
+    const real = createHomeboxClient({ baseUrl: 'http://homebox.test', token: 'hb_KEY', fetch: async () => respond() })
+    vi.stubGlobal('useHomebox', () => real)
+    const client = await connect(issue())
+    for (const [tool, args] of [
+      ['search_items', { query: 'x' }], ['get_item', { itemId: s.ids.clips }], ['get_location_tree', {}],
+      ['get_location', { locationId: s.ids.shelf1 }], ['list_tags', {}],
+    ] as const) {
+      const result = await call(client, tool, args)
+      expect(result.isError, tool).toBe(true)
+      expect(result.data()).toEqual({ code: 'HOMEBOX_UNAVAILABLE', message: 'Homebox недоступен. Проверьте сеть и повторите.' })
+    }
+    expect(everyLog()).not.toMatch(/SECRET-TEXT|hb_KEY/)
+    vi.stubGlobal('useHomebox', () => s.hb.client)
+  })
+})
+
 describe('mcp-token.mjs', () => {
   function failure(...args: string[]) {
     try {
