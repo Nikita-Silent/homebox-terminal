@@ -52,7 +52,7 @@
 `HBOX_AUTH_API_KEY_PEPPER` (не короче 32 байт). Ключ создаётся запросом от имени пользователя:
 
 ```bash
-HB=http://homebox:7745
+HB=http://127.0.0.1:7745   # адрес Homebox для сервера, на котором выполняется команда
 TOKEN=$(curl -s "$HB/api/v1/users/login" -H 'Content-Type: application/json' \
   -d '{"username":"терминал@example.com","password":"…"}' | jq -r .token)
 curl -s "$HB/api/v1/users/self/api-keys" -H "Authorization: Bearer ${TOKEN#Bearer }" \
@@ -60,6 +60,27 @@ curl -s "$HB/api/v1/users/self/api-keys" -H "Authorization: Bearer ${TOKEN#Beare
 ```
 
 Лучше завести для терминала отдельного пользователя в нужной группе Homebox.
+
+Адрес в этой команде и `NUXT_HOMEBOX_BASE_URL` в шаге 2 могут различаться: команда идёт с сервера, терминал — из своего
+контейнера, где `127.0.0.1` — это он сам.
+
+| Где Homebox | `HB` в команде | `NUXT_HOMEBOX_BASE_URL` |
+|---|---|---|
+| На другом компьютере | `http://192.0.2.20:7745` | тот же адрес |
+| На этом же сервере, в другом проекте compose | `http://127.0.0.1:7745`, порт из его `ports` | `http://homebox:7745`: имя его сервиса и порт внутри контейнера |
+
+Во втором случае терминал нужно подключить к сети Homebox. Её имя покажет `docker network ls`, обычно это `<папка>_default`.
+Рядом с `docker-compose.yml` создайте `docker-compose.override.yml`:
+
+```yaml
+services:
+  terminal:
+    networks: [default, homebox]
+networks:
+  homebox:
+    external: true
+    name: homebox_default
+```
 
 ### 2. Настройки
 
@@ -69,7 +90,7 @@ cp .env.example .env
 
 | Переменная | Что задаёт |
 |---|---|
-| `NUXT_HOMEBOX_BASE_URL` | Адрес Homebox без `/api`, например `http://homebox:7745` |
+| `NUXT_HOMEBOX_BASE_URL` | Адрес Homebox без `/api`, каким его видит контейнер терминала (таблица в шаге 1) |
 | `NUXT_HOMEBOX_TOKEN` | API-ключ из шага 1 |
 | `NUXT_ADMIN_NAME`, `NUXT_ADMIN_PIN` | Первый администратор (PIN 6–8 цифр). Создаётся при старте, если активного администратора нет |
 | `NUXT_ALLOWED_HOSTS` | Имена и адреса, по которым открывают терминал, через запятую: `terminal.local,192.168.1.20:3000`. Защита от DNS rebinding; в продакшене задать обязательно. Для `/mcp` пустой список значит «никому» |
@@ -107,13 +128,25 @@ docker compose up -d --build
 { "ok": true, "homebox": "ok", "homeboxConfigured": true, "homeboxVersion": "0.27.0", "homeboxTested": true }
 ```
 
-`homebox` бывает `ok`, `unreachable`, `unauthorized` (ключ не принят) и `not_configured`.
+| `homebox` | Что делать |
+|---|---|
+| `ok` | Связь есть, ключ принят |
+| `unreachable` | Homebox не запущен или адрес не тот. Проверьте `NUXT_HOMEBOX_BASE_URL`: из контейнера `127.0.0.1` не подходит, а Homebox из другого проекта compose виден только через общую сеть (шаг 1). Проверка изнутри: `docker compose exec terminal node -e 'fetch(process.env.NUXT_HOMEBOX_BASE_URL+"/api/v1/status").then(r=>console.log(r.status),e=>console.log(e.cause?.code??e.message))'` должна ответить 200 |
+| `unauthorized` | Homebox не принял ключ. Выпустите новый (шаг 1) и впишите в `NUXT_HOMEBOX_TOKEN`. Если в Homebox сменили `HBOX_AUTH_API_KEY_PEPPER`, старые ключи не действуют |
+| `not_configured` | В `.env` пусто `NUXT_HOMEBOX_BASE_URL` или `NUXT_HOMEBOX_TOKEN` |
+
+**На экране входа «Сотрудники не заведены»** — первый администратор не создан: `NUXT_ADMIN_PIN` пуст или не подошёл. Нужно 6–8 цифр,
+не одинаковых и не подряд (`123456` не подойдёт). Причина видна в `docker compose logs terminal`, строка `[auth]`.
+
+После правки `.env` выполните `docker compose up -d`: `restart` новые значения не подхватит.
+
+Состояние `healthy` в `docker compose ps` значит только, что терминал отвечает. Недоступный Homebox его не меняет.
 
 ## Доступ ИИ-клиента (MCP)
 
 Claude Code и другие MCP-клиенты могут искать вещи и смотреть полки от имени сотрудника: адрес `/mcp`, вход по токену.
-Перемещать вещи может только токен, выпущенный [с правом перемещать](#право-перемещать). Создать, исправить или удалить
-запись через MCP нельзя. Пока не выпущен ни один токен, `/mcp` не пускает никого.
+Перемещать вещи может только токен, выпущенный [с правом перемещать](#право-перемещать). Самостоятельно создать,
+исправить или удалить запись через MCP нельзя; если переносят часть количества, на новой полке появляется новая запись. Пока не выпущен ни один токен, `/mcp` не пускает никого.
 Почему сделано так: [ADR 005](logic/decisions/005-mcp-access.md).
 
 ### Включение
