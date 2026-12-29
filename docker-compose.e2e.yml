@@ -1,4 +1,5 @@
 # Disposable Homebox for the end-to-end tests (pnpm test:e2e). No volume: every run starts empty.
+name: homebox-terminal-e2e
 services:
   homebox:
     image: ghcr.io/sysadminsmedia/homebox:0.27.1

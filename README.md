@@ -72,16 +72,11 @@ curl -s "$HB/api/v1/users/self/api-keys" -H "Authorization: Bearer ${TOKEN#Beare
 | На этом же сервере, в другом проекте compose | `http://127.0.0.1:7745`, порт из его `ports` | `http://homebox:7745`: имя его сервиса и порт внутри контейнера |
 
 Во втором случае терминал нужно подключить к сети Homebox. Её имя покажет `docker network ls`, обычно это `<папка>_default`.
-Рядом с `docker-compose.yml` создайте `docker-compose.override.yml`:
+Впишите его в `.env` (шаг 2), обе строки сразу:
 
-```yaml
-services:
-  terminal:
-    networks: [default, homebox]
-networks:
-  homebox:
-    external: true
-    name: homebox_default
+```
+HOMEBOX_NETWORK=homebox_default
+HOMEBOX_NETWORK_EXTERNAL=true
 ```
 
 ### 2. Настройки
@@ -94,9 +89,11 @@ cp .env.example .env
 |---|---|
 | `NUXT_HOMEBOX_BASE_URL` | Адрес Homebox без `/api`, каким его видит контейнер терминала (таблица в шаге 1) |
 | `NUXT_HOMEBOX_TOKEN` | API-ключ из шага 1 |
+| `HOMEBOX_NETWORK`, `HOMEBOX_NETWORK_EXTERNAL` | Сеть Homebox, если он на этом же сервере (шаг 1). Иначе не нужны |
+| `TERMINAL_BIND` | Только для Docker: на каком адресе сервера открыт терминал, например `192.0.2.10:3000`. Пусто — `127.0.0.1:3000`, и терминал виден только с самого сервера |
 | `NUXT_ADMIN_NAME`, `NUXT_ADMIN_PIN` | Первый администратор (PIN 6–8 цифр). Создаётся при старте, если активного администратора нет |
 | `NUXT_ALLOWED_HOSTS` | Имена и адреса, по которым открывают терминал, через запятую: `terminal.local,192.168.1.20:3000`. Защита от DNS rebinding; в продакшене задать обязательно. Для `/mcp` пустой список значит «никому» |
-| `NUXT_JOURNAL_PATH` | Файл SQLite. В Docker уже указывает на том `/data` |
+| `NUXT_JOURNAL_PATH` | Файл SQLite. В Docker эта строка не действует: файл всегда в томе `/data` |
 | `NUXT_JOURNAL_RETENTION_YEARS` | Сколько лет хранить журнал, по умолчанию 5 (`0` — всегда). Незавершённые операции не удаляются |
 | `NUXT_SESSION_IDLE_MINUTES` | Автовыход после простоя, по умолчанию 15 минут |
 
@@ -106,13 +103,84 @@ cp .env.example .env
 docker compose up -d --build
 ```
 
-Терминал откроется на порту `3000`. Дальше:
+Терминал откроется на `http://127.0.0.1:3000`, только на самом сервере. Чтобы открывать его с других компьютеров, задайте
+`TERMINAL_BIND`. Дальше:
 
 1. Войти администратором, на странице «Сотрудники» завести сотрудников с PIN.
 2. На складском ПК открыть терминал в браузере на весь экран (кнопка справа в верхней панели или режим киоска).
 
-Журнал и сотрудники лежат в томе `journal`. Резервная копия — это файл `journal.sqlite` из него. Рядом могут
+Журнал и сотрудники лежат в томе `homebox-terminal_journal`; от имени папки он не зависит. Резервная копия — это файл `journal.sqlite` из него. Рядом могут
 лежать `-wal` и `-shm`: копируйте вместе с ними или через `sqlite3 journal.sqlite ".backup копия.sqlite"`.
+
+**Обновляете версию, где порт был открыт всем, а том назывался `<папка>_journal`:** до `git pull` выполните `docker compose down`,
+после задайте `TERMINAL_BIND` и перенесите сеть Homebox из `docker-compose.override.yml` в `.env`. Если папка называлась не
+`homebox-terminal`, до первого запуска скопируйте журнал, иначе терминал начнёт с пустого:
+`docker run --rm -v <папка>_journal:/from:ro -v homebox-terminal_journal:/to alpine cp -a /from/. /to/`.
+
+### Установка в Arcane
+
+Arcane сам берёт файлы из GitHub, и образ собирается на той же машине. Названия кнопок — из английского интерфейса Arcane 3.5.1.
+`192.0.2.10` — адрес этой машины, `terminal.example` — имя терминала: замените своими.
+
+1. **Репозиторий.** **Git Syncs → Git Repositories**, добавить `https://github.com/Nikita-Silent/homebox-terminal.git`,
+   **Authentication Type** — **None**: репозиторий публичный.
+2. **Синхронизация.** **Git Syncs → Add Git Sync**:
+
+   | Поле | Значение |
+   |---|---|
+   | Sync Name | `homebox-terminal` |
+   | Branch | `main` |
+   | Compose File Path | `docker-compose.yml`. Остальные compose-файлы — для разработки и тестов |
+   | Sync Files | включить, иначе образ не из чего собрать |
+   | Auto Sync | выключить |
+   | Redeploy After Sync | **Never (files only)** |
+   | Pull Image After Sync | выключить |
+   | Sync File Limits | не менять: файлов около 200, а предел 500 |
+
+   Синхронизация начнётся сразу. Появится остановленный проект без `.env`, это нормально.
+3. **Ключ Homebox** выпустите, как в [шаге 1](#1-api-ключ-homebox): команду можно выполнить на любом компьютере, который видит Homebox.
+4. **Настройки.** На странице проекта, **Environment (.env)**, затем **Save**. Синхронизация этот файл не трогает.
+
+   ```
+   NUXT_HOMEBOX_BASE_URL=http://192.0.2.20:7745
+   NUXT_HOMEBOX_TOKEN=hb_…
+   NUXT_ALLOWED_HOSTS=terminal.example,192.0.2.10:3000
+   NUXT_ADMIN_NAME=Администратор
+   NUXT_ADMIN_PIN=
+   TERMINAL_BIND=192.0.2.10:3000
+   ```
+
+   - **Homebox на другой машине:** в первой строке её адрес и порт Homebox. Не домен за Traefik: связь должна быть
+     [прямой](#требования).
+   - **Homebox на этой же машине, в другом проекте:** первая строка — `http://homebox:7745` (имя его сервиса и порт внутри
+     контейнера), и добавьте две строки сети из [шага 1](#1-api-ключ-homebox). Имя сети видно в разделе **Networks**.
+   - `docker-compose.override.yml` не заводите: Git Sync удаляет его при каждой синхронизации.
+   - `NUXT_ADMIN_PIN` — 6–8 цифр, не одинаковых и не подряд.
+5. **Запуск:** **Deploy**. Первая сборка идёт несколько минут, ей нужен интернет.
+6. **Проверка:** `http://192.0.2.10:3000/api/health` отвечает `"homebox":"ok"`. Другой ответ — в [таблице](#проверка). После правки
+   `.env` нажимайте **Redeploy**, **Restart** её не прочитает.
+7. **Traefik:** маршрут `terminal.example` на `http://192.0.2.10:3000`. Исходный `Host` и `X-Forwarded-Proto` Traefik передаёт сам:
+   не выключайте `passHostHeader`. Ответа он по умолчанию ждёт без ограничения; если `responseHeaderTimeout` или `writeTimeout`
+   заданы, нужно не меньше 120 с. Порт 3000 закройте firewall для всех, кроме Traefik. Затем уберите `192.0.2.10:3000` из
+   `NUXT_ALLOWED_HOSTS` и нажмите **Redeploy**.
+
+**Обновление.** Снимите копию журнала, нажмите **Sync from Git**, затем **Redeploy**. Любой **Deploy** и **Redeploy** собирает образ из файлов
+в папке, даже ради правки `.env`. Если сборка не прошла, работает прежний контейнер.
+
+**Копия журнала** без терминала сервера. Терминалом в это время не пользуйтесь.
+
+1. Страница контейнера, вкладка **Shell**. Незавершённых должно быть 0, иначе подождите минуту и повторите:
+
+   ```sh
+   node -e 'const s=require("node:sqlite"),d=new s.DatabaseSync("/data/journal.sqlite");console.log("Незавершённых:",d.prepare("SELECT COUNT(*) AS n FROM transfers WHERE status = ?").get("pending").n);s.backup(d,"/data/copy.sqlite").then(()=>console.log("Копия готова"))'
+   ```
+
+2. **Volumes → homebox-terminal_journal**, вкладка **Workspace**: скачайте `copy.sqlite`. В файле хеши PIN и сессии, храните его
+   закрытым. Затем в **Shell** удалите его из тома: `rm /data/copy.sqlite`.
+
+**Что стирает журнал вместе с сотрудниками:** **Destroy** с галочкой **Remove volumes**; удаление `homebox-terminal_journal` в **Volumes**;
+**Prune Volumes** со всеми неиспользуемыми томами, в том числе по расписанию, если проект в это время остановлен через **Down**. Сами
+**Down**, **Redeploy**, **Destroy** без галочки и синхронизация том не трогают.
 
 ### Сканер и камера
 
