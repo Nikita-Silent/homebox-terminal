@@ -179,14 +179,9 @@ async function previewAll(open = lines.value.filter(line => !line.sent)) {
   if (moving.value) return
   const seq = ++previewSeq
   const place = target.value
-  for (const line of open) {
-    const s = lineState(line.item.id)
-    s.preview = null
-    s.error = null
-  }
-  if (!place || !open.length) return
   const states = open.map(line => lineState(line.item.id))
-  for (const s of states) s.loading = true
+  for (const s of states) Object.assign(s, { preview: null, error: null, loading: !!place })
+  if (!place || !open.length) return
   try {
     const checks = await $fetch<TransferCheck[]>('/api/transfers/previews', {
       method: 'POST',
@@ -234,7 +229,14 @@ const debouncedPreview = useDebounceFn(() => previewAll(), 250)
 watch(
   // One string: an array would be new, hence «changed», every time an item is read again.
   () => [target.value?.id, ...lines.value.map(l => `${l.item.id}:${l.quantity}:${l.item.quantity}:${l.item.location?.id}`)].join(),
-  () => debouncedPreview(),
+  () => {
+    // The answers on the screen are about the previous shelf or quantity: the lines are «being checked» until the new ones.
+    if (target.value && !moving.value) {
+      previewSeq++
+      for (const line of lines.value) if (!line.sent) Object.assign(lineState(line.item.id), { preview: null, error: null, loading: true })
+    }
+    debouncedPreview()
+  },
 )
 
 function chooseTarget(place: PickedLocation) {

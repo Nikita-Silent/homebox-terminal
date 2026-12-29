@@ -174,7 +174,7 @@ describe('request guards', () => {
 
     it('refuses a sign-in body over 64 KB with 413, with and without Content-Length', async () => {
       const sized = (bytes: number) => JSON.stringify({ pad: 'x'.repeat(bytes - 10) })
-      for (const headers of [{}, { 'transfer-encoding': 'chunked' }]) {
+      for (const headers of [{}, { 'transfer-encoding': 'chunked' }] as Record<string, string>[]) {
         const fits = send(headers)
         fits.end(sized(64 * 1024))
         expect(await answer(fits)).toMatchObject({ status: 422, data: { code: 'VALIDATION' } })

@@ -36,15 +36,10 @@ const nextButton = ref<{ $el: HTMLElement } | null>(null)
 onMounted(() => nextButton.value?.$el?.focus({ preventScroll: true }))
 
 /** The next scan starts the next move without touching the screen. */
-useScanner(async (code) => {
-  try {
-    const found = await lookupCode(code)
-    if (found.items.length === 1) await navigateTo(`/item/${found.items[0]!.id}`)
-    else await navigateTo({ path: '/', query: { q: code } })
-  }
-  catch {
-    await navigateTo({ path: '/', query: { q: code } })
-  }
+const searchFor = (code: string) => navigateTo({ path: '/', query: { q: code } })
+useLookupScanner({
+  found: (found, code) => found.items.length === 1 ? navigateTo(`/item/${found.items[0]!.id}`) : searchFor(code),
+  failed: (_, code) => searchFor(code),
 })
 
 const stamp = computed(() => {

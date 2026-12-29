@@ -122,6 +122,28 @@ describe('item card', () => {
     expect(document.querySelector('[role="dialog"]')).toBeNull()
   })
 
+  it('keeps the focus inside the open photo and gives it back to the picture', async () => {
+    const page = await mountPage(CardPage, { route: `/item/${ID}`, attachTo: document.body })
+    const thumb = page.find('[aria-label="Открыть фото во весь экран"]').element as HTMLElement
+    thumb.focus()
+    thumb.click()
+    await settle(50)
+    const dialog = document.querySelector('[role="dialog"]')!
+    expect(document.activeElement?.textContent).toContain('Закрыть')
+    const tab = (shiftKey: boolean) => document.activeElement!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', shiftKey, bubbles: true, cancelable: true }))
+    // «Закрыть» is the last key: Tab goes round to the first one, and back.
+    tab(false)
+    expect(document.activeElement?.getAttribute('aria-label')).toBe('Увеличить')
+    tab(true)
+    expect(document.activeElement?.textContent).toContain('Закрыть')
+    ;(page.find(`a[href="/item/${ID}/move"]`).element as HTMLElement).focus()
+    expect(dialog.contains(document.activeElement)).toBe(true)
+    ;(document.activeElement as HTMLElement).click()
+    await settle(50)
+    expect(document.querySelector('[role="dialog"]')).toBeNull()
+    expect(document.activeElement).toBe(thumb)
+  })
+
   it('puts the item into the cart once', async () => {
     const page = await mountPage(CardPage, { route: `/item/${ID}` })
     await page.findAll('button').find(b => b.text().includes('В корзину'))!.trigger('click')

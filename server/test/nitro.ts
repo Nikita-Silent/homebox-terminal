@@ -165,7 +165,7 @@ export async function createTestServer(config: Partial<TestConfig> = {}) {
   const app = h3.createApp()
   // `request` below has no Node stream behind it: the body comes from the web request.
   app.use(h3.defineEventHandler((event) => {
-    if (event.web) event.node.req.iterator = () => (event.web!.request!.body ?? [])[Symbol.asyncIterator]()
+    if (event.web) event.node.req.iterator = () => (event.web!.request!.body ?? new Blob().stream())[Symbol.asyncIterator]()
   }))
   app.use((await import('../middleware/01.security')).default)
   app.use((await import('../middleware/02.auth')).default)

@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import type { ItemSummary } from '#shared/types/terminal'
 import { Maximize2, Minus, Plus, X } from '@lucide/vue'
+import { DialogContent, DialogDescription, DialogPortal, DialogRoot, DialogTitle } from 'reka-ui'
 
 /**
  * The item photo over the whole screen, for reading a marking on the equipment. Two fingers zoom,
@@ -14,6 +15,7 @@ const MIN = 1
 const MAX = 6
 
 const stage = ref<HTMLElement | null>(null)
+const closeKey = ref<HTMLElement | null>(null)
 const scale = ref(1)
 const x = ref(0)
 const y = ref(0)
@@ -101,23 +103,27 @@ function onWheel(event: WheelEvent) {
   zoomTo(scale.value * (event.deltaY < 0 ? 1.2 : 1 / 1.2), { x: event.clientX, y: event.clientY })
 }
 
-onKeyStroke('Escape', () => emit('close'))
-
 const keyClass = 't-label flex h-16 min-w-16 items-center justify-center gap-2 border-[3px] border-paper px-4 text-xl hover:bg-paper hover:text-ink active:bg-paper active:text-ink focus-visible:outline-paper disabled:border-dashed disabled:text-paper/50 disabled:hover:bg-ink disabled:hover:text-paper/50'
 </script>
 
 <template>
-  <Teleport to="body">
-    <div
+  <DialogRoot
+    default-open
+    @update:open="emit('close')"
+  >
+    <DialogPortal>
+    <DialogContent
       class="fixed inset-0 z-50 flex flex-col bg-ink text-paper"
-      role="dialog"
       aria-modal="true"
-      :aria-label="`Фото: ${item.name}`"
+      @open-auto-focus.prevent="closeKey?.focus()"
     >
       <div class="flex flex-wrap items-center gap-3 px-4 py-3 sm:px-8">
-        <p class="t-label min-w-0 flex-1 truncate text-2xl">
-          {{ item.name }}
-        </p>
+        <DialogTitle
+          as="p"
+          class="t-label min-w-0 flex-1 truncate text-2xl"
+        >
+          <span class="sr-only">Фото: </span>{{ item.name }}
+        </DialogTitle>
         <div
           class="flex gap-2"
           role="group"
@@ -162,9 +168,9 @@ const keyClass = 't-label flex h-16 min-w-16 items-center justify-center gap-2 b
           </button>
         </div>
         <button
+          ref="closeKey"
           type="button"
           :class="keyClass"
-          autofocus
           @click="emit('close')"
         >
           <X
@@ -193,9 +199,10 @@ const keyClass = 't-label flex h-16 min-w-16 items-center justify-center gap-2 b
           draggable="false"
         />
       </div>
-      <p class="t-small px-4 pb-3 text-center sm:px-8">
+      <DialogDescription class="t-small px-4 pb-3 text-center sm:px-8">
         Два пальца — увеличить, один — сдвинуть, двойное касание — приблизить
-      </p>
-    </div>
-  </Teleport>
+      </DialogDescription>
+    </DialogContent>
+    </DialogPortal>
+  </DialogRoot>
 </template>

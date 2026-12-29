@@ -71,12 +71,15 @@ async function submit() {
   }
 }
 
-/** A hardware keyboard works too: digits, Backspace, Enter, Escape. */
+/** A hardware keyboard works too: digits, Backspace, Enter, Escape. Enter on a focused button presses that button. */
 function onKeydown(event: KeyboardEvent) {
   if (!chosen.value || event.ctrlKey || event.altKey || event.metaKey) return
   if (/^\d$/.test(event.key)) press(event.key)
   else if (event.key === 'Backspace') erase()
-  else if (event.key === 'Enter') submit()
+  else if (event.key === 'Enter') {
+    if (event.target instanceof Element && event.target.closest('button, a')) return
+    submit()
+  }
   else if (event.key === 'Escape') back()
   else return
   event.preventDefault()
@@ -230,10 +233,12 @@ const keyClass = 't-num frame flex h-20 items-center justify-center bg-paper tex
       />
       </div>
 
+      <!-- A tapped digit takes no focus: Enter after it still sends the PIN. -->
       <div
         class="grid grid-cols-3 gap-3"
         role="group"
         aria-label="Клавиатура PIN"
+        @mousedown.prevent
       >
         <button
           v-for="key in keys"

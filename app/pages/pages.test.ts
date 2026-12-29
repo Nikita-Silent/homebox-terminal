@@ -87,6 +87,26 @@ describe('sign-in page', () => {
     expect(page.text()).toContain('Кто работает?')
   })
 
+  it('Enter presses a focused button, and sends the PIN from anywhere else', async () => {
+    const page = await mountSuspended(LoginPage, { attachTo: document.body })
+    await page.findAll('li button').at(0)!.trigger('click')
+    for (const digit of '1111') press(digit)
+    await flushPromises()
+    const other = page.findAll('button').find((b: { text: () => string }) => b.text().includes('Другой сотрудник'))!
+    // The browser presses the button by itself unless the key is taken away from it.
+    const enter = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true })
+    other.element.dispatchEvent(enter)
+    await settle(50)
+    expect(enter.defaultPrevented).toBe(false)
+    expect(attempts).toHaveLength(0)
+    document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }))
+    await vi.waitFor(() => expect(attempts).toHaveLength(1))
+    // A tapped digit does not take the focus, so Enter after it still sends.
+    const tap = new MouseEvent('mousedown', { bubbles: true, cancelable: true })
+    page.find('[aria-label="Клавиатура PIN"] button').element.dispatchEvent(tap)
+    expect(tap.defaultPrevented).toBe(true)
+  })
+
   it('explains an automatic sign-out', async () => {
     const idle = await mountSuspended(LoginPage, { route: '/login?reason=idle' })
     expect(idle.text()).toContain('Терминал закрылся после бездействия')
@@ -184,6 +204,31 @@ describe('cart page', () => {
     expect(page.text()).toContain('Запись переедет целиком')
     expect(page.text()).toContain('Появится новая запись со своим UID')
     expect(page.text()).toContain('2 поз. · 2 шт.')
+    expect(moveButton(page).attributes('disabled')).toBeUndefined()
+  })
+
+  it('shows the lines as being checked from the scan to the answer, never as wrong', async () => {
+    useCart().add(item('b', 40))
+    const page = await mountSuspended(CartPage)
+    await settle()
+    const seen = new Set<string>()
+    const watching = new MutationObserver(() => {
+      if (page.text().includes('Проверьте строк')) seen.add('wrong')
+      if (page.text().includes('Проверяем по Homebox')) seen.add('checking')
+    })
+    watching.observe(page.element.parentElement ?? page.element, { subtree: true, childList: true, characterData: true, attributes: true })
+    scan('SHELF2')
+    await settle(500)
+    watching.disconnect()
+    expect([...seen]).toEqual(['checking'])
+    expect(moveButton(page).attributes('disabled')).toBeUndefined()
+
+    // A new quantity is checked anew: the old answer does not let the move start.
+    useCart().lines.value[0]!.quantity = 2
+    await flushPromises()
+    expect(page.text()).toContain('Проверяем по Homebox')
+    expect(moveButton(page).attributes('disabled')).toBeDefined()
+    await settle(500)
     expect(moveButton(page).attributes('disabled')).toBeUndefined()
   })
 
