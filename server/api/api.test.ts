@@ -380,6 +380,20 @@ describe('transfers', () => {
   })
   const opId = '0a0a0a0a-0a0a-4a0a-8a0a-0a0a0a0a0a0a'
 
+  it('explains a journal that cannot be written, and leaves Homebox alone', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {})
+    const full = () => {
+      throw Object.assign(new Error('database or disk is full'), { code: 'ERR_SQLITE_ERROR', errcode: 13 })
+    }
+    const unwritable = { status: 500, code: 'INTERNAL', message: expect.stringContaining('не может записать журнал') }
+    vi.spyOn(s.journal, 'insert').mockImplementation(full)
+    expect(await s.request('POST', '/api/transfers', { cookie: staff, body: body(s, { opId, mergeIntoId: null }) })).toMatchObject(unwritable)
+    expect(s.hb.get(s.ids.switches)).toMatchObject({ quantity: 3, parent: { id: s.ids.shelf1 } })
+    // The session's last use is written before any other request.
+    vi.spyOn(s.auth, 'authenticate').mockImplementation(full)
+    expect(await s.request('GET', '/api/auth/me', { cookie: staff })).toMatchObject(unwritable)
+  })
+
   it('previews without changing anything', async () => {
     const res = await s.request('POST', '/api/transfers/preview', { cookie: staff, body: body(s) })
     expect(res.body).toMatchObject({ kind: 'split', quantity: 1, target: { id: s.ids.shelf2 } })

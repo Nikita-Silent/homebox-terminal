@@ -207,6 +207,19 @@ describe('cart page', () => {
     expect(moveButton(page).attributes('disabled')).toBeUndefined()
   })
 
+  it('takes a fractional quantity as a whole, without offering a part', async () => {
+    registerEndpoint('/api/items/b', () => ({ ...item('b', 2.5), locationPath: [] }))
+    useCart().add(item('b', 2.5))
+    const page = await mountSuspended(CartPage)
+    scan('SHELF2')
+    await settle(500)
+    expect(page.find('[aria-label^="Количество «Item b»"]').exists()).toBe(false)
+    expect(page.text()).toContain('1 поз. · 2.5 шт.')
+    await moveButton(page).trigger('click')
+    await settle()
+    expect(moves).toEqual([expect.objectContaining({ itemId: 'b', quantity: 2.5, expectedQuantity: 2.5 })])
+  })
+
   it('shows the lines as being checked from the scan to the answer, never as wrong', async () => {
     useCart().add(item('b', 40))
     const page = await mountSuspended(CartPage)
@@ -980,6 +993,18 @@ describe('move page choices', () => {
     await settle()
     expect(posted).toEqual([expect.objectContaining({ mergeIntoId: 'm2', quantity: 2, targetLocationId: 'shelf2' })])
     expect(useRouter().currentRoute.value.path).toBe(`/result/${posted[0]!.opId}`)
+  })
+
+  it('takes a fractional quantity as a whole, without offering a part', async () => {
+    registerEndpoint(`/api/items/${ITEM}`, () => ({ ...item(ITEM, 2.5), locationPath: [] }))
+    registerEndpoint('/api/transfers/preview', { method: 'POST', handler: async event =>
+      ({ kind: 'whole', quantity: (await readBody(event)).quantity, suggestedMergeIntoId: null, mergeCandidates: [] }) })
+    const page = await mountSuspended(MovePage, { route: `/item/${ITEM}/move?to=shelf2` })
+    await settle(500)
+    expect(page.find('[aria-label="Больше"]').exists()).toBe(false)
+    await page.findAll('button').find((b: { text: () => string }) => b.text().includes('Подтвердить'))!.trigger('click')
+    await settle()
+    expect(posted).toEqual([expect.objectContaining({ quantity: 2.5, expectedQuantity: 2.5 })])
   })
 
   it('can write the quantity as a separate record instead', async () => {

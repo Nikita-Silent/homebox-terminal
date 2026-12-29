@@ -1,3 +1,7 @@
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { dirname, join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
 import { z } from 'zod'
 import type { HbEntitySummary } from '../homebox/types'
@@ -32,6 +36,30 @@ describe('toHttpError', () => {
     expect(toHttpError(new HomeboxError(0, 'Homebox is unreachable: ECONNREFUSED 10.0.0.1'))).toMatchObject({ statusCode: 503, data: { message: expect.not.stringContaining('10.0.0.1') } })
     expect(toHttpError(new HomeboxError(500, 'sql'))).toMatchObject({ data: { code: 'HOMEBOX_UNAVAILABLE' } })
     expect(toHttpError(new HomeboxError(422, 'quantity must be int'))).toMatchObject({ statusCode: 500, data: { message: 'Homebox отклонил запрос (код 422)' } })
+  })
+
+  it('says that the journal cannot be written when SQLite says so', async () => {
+    const { toHttpError } = await import('./errors')
+    vi.spyOn(console, 'error').mockImplementation(() => {})
+    const path = join(mkdtempSync(join(tmpdir(), 'hbt-full-')), 'journal.sqlite')
+    const db = new DatabaseSync(path)
+    db.exec('CREATE TABLE t (x TEXT); PRAGMA max_page_count = 3')
+    const readOnly = new DatabaseSync(path, { readOnly: true })
+    const failure = (write: () => unknown) => {
+      try {
+        write()
+      }
+      catch (error) {
+        return toHttpError(error)
+      }
+    }
+    const unwritable = { statusCode: 500, data: { code: 'INTERNAL', message: 'Терминал не может записать журнал: проверьте место на диске сервера' } }
+    expect(failure(() => db.prepare('INSERT INTO t VALUES (?)').run('x'.repeat(100_000)))).toMatchObject(unwritable)
+    expect(failure(() => readOnly.exec('INSERT INTO t VALUES (1)'))).toMatchObject(unwritable)
+    expect(failure(() => db.exec('not sql'))).toMatchObject({ data: { message: 'Внутренняя ошибка сервера' } })
+    readOnly.close()
+    db.close()
+    rmSync(dirname(path), { recursive: true })
   })
 
   it('passes h3 errors through and hides unexpected ones', async () => {

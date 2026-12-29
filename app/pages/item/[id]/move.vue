@@ -61,8 +61,7 @@ function findLocation(locationId: string): PickedLocation | null {
 }
 
 watch(item, (value) => {
-  if (value && quantity.value > value.quantity) quantity.value = Math.max(1, value.quantity)
-  if (value && value.quantity <= 1) quantity.value = value.quantity
+  if (value) quantity.value = keepChosen(quantity.value, value.quantity)
 }, { immediate: true })
 
 if (sent.value) quantity.value = sent.value.quantity
@@ -301,7 +300,7 @@ watch(target, cancelScan, { flush: 'sync' })
       />
 
       <section
-        v-if="item.quantity > 1"
+        v-if="canSplit(item.quantity)"
         :inert="!!sent"
         aria-labelledby="qty-heading"
         class="flex flex-col gap-3"

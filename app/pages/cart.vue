@@ -103,8 +103,7 @@ async function refreshItems(open = lines.value.filter(line => !line.sent)) {
     try {
       const fresh = await $fetch<ItemDetail>(`/api/items/${line.item.id}`)
       line.item = fresh
-      if (line.quantity > fresh.quantity) line.quantity = Math.max(1, fresh.quantity)
-      if (fresh.quantity <= 1) line.quantity = fresh.quantity
+      line.quantity = keepChosen(line.quantity, fresh.quantity)
     }
     catch (e) {
       if (toApiError(e).code === 'NOT_FOUND') vanished.push(line)
@@ -255,7 +254,8 @@ function outcome(line: CartLine) {
   return line.quantity < line.item.quantity ? 'Появится новая запись со своим UID' : 'Запись переедет целиком'
 }
 
-const pieces = computed(() => lines.value.reduce((sum, line) => sum + line.quantity, 0))
+// Rounded: fractions add up to 3.3000000000000003.
+const pieces = computed(() => Number(lines.value.reduce((sum, line) => sum + line.quantity, 0).toFixed(6)))
 const blocked = computed(() => lines.value.filter((line) => {
   const s = lineState(line.item.id)
   if (line.sent) return !s.missing
@@ -574,7 +574,7 @@ const finishedGroups = computed(() => FINISHED
           </div>
           <!-- The quantity is the row's own key: the stepper opens under it only when needed. -->
           <button
-            v-if="line.item.quantity > 1"
+            v-if="canSplit(line.item.quantity)"
             type="button"
             class="flex w-28 shrink-0 flex-col items-center justify-center border-l-[3px] border-ink px-2 hover:bg-wash active:bg-ink active:text-paper disabled:cursor-not-allowed sm:w-36"
             :class="editing === line.item.id && 'bg-ink text-paper hover:bg-ink'"
@@ -608,7 +608,7 @@ const finishedGroups = computed(() => FINISHED
         </div>
 
         <div
-          v-if="editing === line.item.id && line.item.quantity > 1 && !line.sent"
+          v-if="editing === line.item.id && canSplit(line.item.quantity) && !line.sent"
           class="rule px-4 py-3 sm:px-5"
         >
           <QuantityStepper

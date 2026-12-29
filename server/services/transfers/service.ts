@@ -63,10 +63,11 @@ const RESULT_WAIT_MS = 10_000
 
 /**
  * Records with quantity 1 are individually tracked units with their own history and are never
- * merged, neither as source nor as target. Only quantity-tracked records (> 1) are combined.
+ * merged, neither as source nor as target. Only quantity-tracked records (> 1) are combined. A fractional quantity,
+ * which Homebox allows, is only moved as a whole.
  */
 export function isQuantityTracked(entity: { quantity: number }) {
-  return entity.quantity > 1
+  return entity.quantity > 1 && Number.isInteger(entity.quantity)
 }
 
 /** Same product for merging: manufacturer + model when the model is set, otherwise the exact name. */
@@ -185,7 +186,7 @@ export function createTransferService(deps: TransferServiceDeps) {
    * whether it may be merged: only a quantity-tracked record that is not a container.
    */
   async function validate(input: TransferPreviewInput, source: HbEntity, target: HbEntity, from?: Reads) {
-    if (!Number.isInteger(input.quantity) || input.quantity < 0) {
+    if (input.quantity < 0 || (!Number.isInteger(input.quantity) && input.quantity !== input.expectedQuantity)) {
       throw new TransferError('VALIDATION', 'Количество должно быть целым положительным числом')
     }
     if (source.quantity !== input.expectedQuantity) {
@@ -311,7 +312,7 @@ export function createTransferService(deps: TransferServiceDeps) {
     }
 
     if (!canMerge) {
-      throw new TransferError('VALIDATION', 'Поштучную запись (1 шт.) и предмет с вложениями объединять нельзя')
+      throw new TransferError('VALIDATION', 'Поштучную запись (1 шт.), дробное количество и предмет с вложениями объединять нельзя')
     }
     const mergeInto = await loadEntity(input.mergeIntoId, 'Запись для объединения не найдена в Homebox')
     if (mergeInto.id === source.id || mergeInto.entityType.isLocation || mergeInto.parent?.id !== target.id) {
@@ -322,7 +323,7 @@ export function createTransferService(deps: TransferServiceDeps) {
       throw new TransferError('VALIDATION', 'Запись для объединения — другой товар')
     }
     if (!isQuantityTracked(mergeInto)) {
-      throw new TransferError('VALIDATION', 'В поштучную запись (1 шт.) добавлять количество нельзя')
+      throw new TransferError('VALIDATION', 'В поштучную запись (1 шт.) и к дробному количеству добавлять нельзя')
     }
     context.mergeIntoName = mergeInto.name
     context.mergeIntoQuantity = mergeInto.quantity

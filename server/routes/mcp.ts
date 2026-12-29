@@ -121,8 +121,8 @@ type Answer = (tool: string, run: () => Promise<unknown>, opId?: string) => Prom
 
 const TransferFields = {
   ...TransferPreviewSchema.shape,
-  // 0 moves a record that has 0, as a whole; the transfer service refuses it for any other.
-  quantity: z.int().min(0),
+  // 0 and a fraction move only a record that has exactly as much, as a whole: the transfer service checks it.
+  quantity: z.number().min(0),
   expectedQuantity: z.number().min(0),
 }
 

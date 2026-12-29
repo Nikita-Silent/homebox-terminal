@@ -207,6 +207,34 @@ describe('saga failures and recovery', () => {
   })
 })
 
+describe('a fractional quantity', () => {
+  const cable = (extra: Partial<TransferInput> = {}) => input({ itemId: 'cable', quantity: 2.5, expectedQuantity: 2.5, ...extra })
+  beforeEach(() => {
+    hb.addItem('cable', 'Кабель', 'shelf-a', { quantity: 2.5 })
+  })
+
+  it('moves as a whole, and the journal keeps it', async () => {
+    const { opId: _op, mergeIntoId: _merge, ...preview } = cable()
+    expect(await service.preview(preview)).toMatchObject({ kind: 'whole', quantity: 2.5, mergeCandidates: [] })
+    expect(await service.execute(cable(), ACTOR)).toMatchObject({ status: 'done', kind: 'whole', quantity: 2.5, target: { quantity: 2.5 } })
+    expect(hb.get('cable')).toMatchObject({ quantity: 2.5, parent: { id: 'shelf-b' } })
+    expect(journal.listByStatus('done')[0]!.plan.quantity).toBe(2.5)
+  })
+
+  it('is neither divided nor merged, and nothing is added to it', async () => {
+    for (const quantity of [1, 1.5]) await expect(service.execute(cable({ quantity }), ACTOR)).rejects.toMatchObject({ code: 'VALIDATION' })
+    await expect(service.execute(input({ quantity: 1.5 }), ACTOR)).rejects.toMatchObject({ code: 'VALIDATION' })
+    hb.addItem('whole-b', 'Кабель', 'shelf-b', { quantity: 5 })
+    const { opId: _op, mergeIntoId: _merge, ...preview } = cable()
+    expect(await service.preview(preview)).toMatchObject({ kind: 'whole', mergeCandidates: [] })
+    await expect(service.execute(cable({ mergeIntoId: 'whole-b' }), ACTOR)).rejects.toMatchObject({ code: 'VALIDATION' })
+    const back = { itemId: 'whole-b', targetLocationId: 'shelf-a', quantity: 2, expectedQuantity: 5, expectedLocationId: 'shelf-b' }
+    expect(await service.preview(back)).toMatchObject({ kind: 'split', mergeCandidates: [] })
+    await expect(service.execute(input({ ...back, mergeIntoId: 'cable' }), ACTOR)).rejects.toMatchObject({ code: 'VALIDATION' })
+    expect([hb.get('cable')!.quantity, hb.get('whole-b')!.quantity]).toEqual([2.5, 5])
+  })
+})
+
 /** Total over all records of the product, half-made copies included. */
 const total = (name: string) => hb.items().filter(i => i.name.endsWith(name)).reduce((sum, i) => sum + i.quantity, 0)
 
