@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import type { ItemDetail, LocationNode, TransferPreview, TransferResult } from '#shared/types/terminal'
+import type { ItemDetail, LocationNode, TransferCheck, TransferPreview, TransferResult } from '#shared/types/terminal'
 import type { PickedLocation } from '~/components/LocationPicker.vue'
 import type { CartLine } from '~/composables/useCart'
 import { ArrowDown, ArrowRight, Check, Pencil, RotateCcw, ScanBarcode, Search, Trash2, X } from '@lucide/vue'
@@ -184,33 +184,38 @@ async function previewAll(open = lines.value.filter(line => !line.sent)) {
     s.preview = null
     s.error = null
   }
-  if (!place) return
-  await Promise.all(open.map(async (line) => {
-    const s = lineState(line.item.id)
-    s.loading = true
-    try {
-      const preview = await $fetch<TransferPreview>('/api/transfers/preview', {
-        method: 'POST',
-        body: {
-          itemId: line.item.id,
-          targetLocationId: place.id,
-          quantity: line.quantity,
-          expectedQuantity: line.item.quantity,
-          expectedLocationId: line.item.location?.id ?? null,
-        },
-      })
-      if (seq !== previewSeq) return
+  if (!place || !open.length) return
+  const states = open.map(line => lineState(line.item.id))
+  for (const s of states) s.loading = true
+  try {
+    const checks = await $fetch<TransferCheck[]>('/api/transfers/previews', {
+      method: 'POST',
+      body: open.map(line => ({
+        itemId: line.item.id,
+        targetLocationId: place.id,
+        quantity: line.quantity,
+        expectedQuantity: line.item.quantity,
+        expectedLocationId: line.item.location?.id ?? null,
+      })),
+    })
+    if (seq !== previewSeq) return
+    states.forEach((s, i) => {
+      const { preview, error } = checks[i]!
+      if (!preview) {
+        s.error = error
+        return
+      }
       s.preview = preview
       s.mergeIntoId = preview.suggestedMergeIntoId
       s.decided = preview.mergeCandidates.length <= 1
-    }
-    catch (e) {
-      if (seq === previewSeq) s.error = toApiError(e)
-    }
-    finally {
-      if (seq === previewSeq) s.loading = false
-    }
-  }))
+    })
+  }
+  catch (e) {
+    if (seq === previewSeq) for (const s of states) s.error = toApiError(e)
+  }
+  finally {
+    if (seq === previewSeq) for (const s of states) s.loading = false
+  }
 }
 
 /** «Подождите и повторите»: an earlier operation on the record ends by itself, and its line is checked again. */

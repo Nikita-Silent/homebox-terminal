@@ -3,7 +3,7 @@ import { getQuery, readBody } from 'h3'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises } from '@vue/test-utils'
 import { mountPage as mountSuspended, scan, settle } from '~/test/mount'
-import type { TransferInput, TransferPreview, TransferResult } from '#shared/types/terminal'
+import type { TransferInput, TransferPreview, TransferPreviewInput, TransferResult } from '#shared/types/terminal'
 import { admin, item, signInAs, staff, tree } from '~/test/fixtures'
 import CartPage from './cart.vue'
 import LoginPage from './login.vue'
@@ -100,9 +100,21 @@ describe('sign-in page', () => {
   })
 })
 
+type Line = Partial<TransferPreview> | { error: [code: string, message: string] }
+
+/** The cart checks all its lines in one request; `answer` is asked about each. */
+function answerPreviews(answer: (move: TransferPreviewInput) => Line | Promise<Line>) {
+  registerEndpoint('/api/transfers/previews', { method: 'POST', handler: async event =>
+    Promise.all((await readBody<TransferPreviewInput[]>(event)).map(async (move) => {
+      const line = await answer(move)
+      return 'error' in line ? { error: { code: line.error[0], message: line.error[1] } } : { preview: line }
+    })),
+  })
+}
+
 describe('cart page', () => {
   const shelf2 = { id: 'shelf2', name: 'Полка 02' }
-  let previews: Record<string, Partial<TransferPreview> | { error: [number, string, string] }>
+  let previews: Record<string, Line>
   let moves: Record<string, unknown>[]
   let reject: Set<string>
 
@@ -123,15 +135,7 @@ describe('cart page', () => {
       if (code === 'SHELF2') return { items: [], location: shelf2 }
       return { items: code === 'ITEMC' ? [item('c')] : [], location: null }
     })
-    registerEndpoint('/api/transfers/preview', {
-      method: 'POST',
-      handler: async (event) => {
-        const body = await readBody(event)
-        const result = previews[body.itemId]!
-        if ('error' in result) throw createError({ statusCode: result.error[0], data: { code: result.error[1], message: result.error[2] } })
-        return result
-      },
-    })
+    answerPreviews(({ itemId }) => previews[itemId]!)
     registerEndpoint('/api/transfers', {
       method: 'POST',
       handler: async (event) => {
@@ -190,7 +194,7 @@ describe('cart page', () => {
   })
 
   it('blocks a line that cannot move and lets it be removed', async () => {
-    previews.a = { error: [422, 'VALIDATION', 'Оборудование уже находится в этой локации'] }
+    previews.a = { error: ['VALIDATION', 'Оборудование уже находится в этой локации'] }
     useCart().add(item('a'))
     useCart().add(item('b', 40))
     const page = await mountSuspended(CartPage)
@@ -445,7 +449,7 @@ describe('cart page', () => {
   })
 
   it('checks a line again by itself once the earlier move of the record is over', async () => {
-    previews.a = { error: [409, 'BUSY', 'Предыдущее перемещение ещё не закончено'] }
+    previews.a = { error: ['BUSY', 'Предыдущее перемещение ещё не закончено'] }
     useCart().add(item('a'))
     const page = await mountSuspended(CartPage)
     scan('SHELF2')
@@ -458,12 +462,11 @@ describe('cart page', () => {
 
   it('checks only the busy line again and keeps the choice made in another one', async () => {
     const asked: string[] = []
-    registerEndpoint('/api/transfers/preview', { method: 'POST', handler: async (event) => {
-      const { itemId } = await readBody(event)
+    answerPreviews(async ({ itemId }) => {
       asked.push(itemId)
-      if (itemId === 'a') throw createError({ statusCode: 409, data: { code: 'BUSY', message: 'Ещё не закончено' } })
+      if (itemId === 'a') return { error: ['BUSY', 'Ещё не закончено'] }
       return preview('b', { kind: 'merge', mergeCandidates: [item('x', 35, { assetId: '000-017' }), item('y', 5, { assetId: '000-028' })] })
-    } })
+    })
     useCart().add(item('a'))
     useCart().add(item('b', 40))
     const page = await mountSuspended(CartPage)
@@ -479,7 +482,7 @@ describe('cart page', () => {
   }, 10_000)
 
   it('does not discard a check of the whole cart that starts while a busy line is read again', async () => {
-    previews.a = { error: [409, 'BUSY', 'Ещё не закончено'] }
+    previews.a = { error: ['BUSY', 'Ещё не закончено'] }
     useCart().add(item('a'))
     useCart().add(item('b', 40))
     const page = await mountSuspended(CartPage)
@@ -502,13 +505,12 @@ describe('cart page', () => {
       await reading.wait
       return { ...item('a'), locationPath: [] }
     })
-    registerEndpoint('/api/transfers/preview', { method: 'POST', handler: async (event) => {
-      const { itemId } = await readBody(event)
-      if (itemId === 'a') throw createError({ statusCode: 409, data: { code: 'BUSY', message: 'Ещё не закончено' } })
+    answerPreviews(async ({ itemId }) => {
+      if (itemId === 'a') return { error: ['BUSY', 'Ещё не закончено'] }
       checks++
       await checking.wait
       return preview('b')
-    } })
+    })
     await vi.waitFor(() => expect(rereads).toBe(1), 4000)
     useCart().lines.value[1]!.quantity = 2
     await vi.waitFor(() => expect(checks).toBe(1), 2000)
@@ -520,16 +522,15 @@ describe('cart page', () => {
   }, 10_000)
 
   it('checks a line again when the item turns out to lie elsewhere', async () => {
-    const asked: string[] = []
+    const asked: (string | null)[] = []
     registerEndpoint('/api/items/a', async () => {
       await new Promise(resolve => setTimeout(resolve, 700))
       return { ...item('a', 1, { location: { id: 'room', name: 'Помещение А' } }), locationPath: [] }
     })
-    registerEndpoint('/api/transfers/preview', { method: 'POST', handler: async (event) => {
-      const { expectedLocationId } = await readBody(event)
+    answerPreviews(({ expectedLocationId }) => {
       asked.push(expectedLocationId)
       return preview('a', { kind: 'whole' })
-    } })
+    })
     useCart().add(item('a'))
     await mountSuspended(CartPage)
     scan('SHELF2')

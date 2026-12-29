@@ -107,6 +107,7 @@ describe('access', () => {
     ['GET', '/api/locations/tree'],
     ['GET', '/api/locations/11111111-1111-4111-8111-111111111111'],
     ['POST', '/api/transfers/preview'],
+    ['POST', '/api/transfers/previews'],
     ['POST', '/api/transfers'],
     ['GET', '/api/transfers/00000000-0000-4000-8000-000000000000'],
     ['GET', '/api/auth/me'],
@@ -304,6 +305,17 @@ describe('transfers', () => {
     const res = await s.request('POST', '/api/transfers/preview', { cookie: staff, body: body(s) })
     expect(res.body).toMatchObject({ kind: 'split', quantity: 1, target: { id: s.ids.shelf2 } })
     expect(s.hb.get(s.ids.switches)!.quantity).toBe(3)
+  })
+
+  it('checks a cart in one request: a line that cannot move says why and does not fail the others', async () => {
+    const lines = [body(s), body(s, { itemId: s.ids.clips, expectedQuantity: 9 }), body(s, { quantity: 3 })]
+    const res = await s.request('POST', '/api/transfers/previews', { cookie: staff, body: lines })
+    expect(res.body).toMatchObject([
+      { preview: { kind: 'split', quantity: 1 } },
+      { error: { code: 'STALE', message: expect.stringContaining('Количество изменилось') } },
+      { preview: { kind: 'whole', quantity: 3 } },
+    ])
+    expect(await s.request('POST', '/api/transfers/previews', { cookie: staff, body: [] })).toMatchObject({ status: 422, code: 'VALIDATION' })
   })
 
   it('moves on behalf of the signed-in employee and shows the result', async () => {
