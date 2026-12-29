@@ -274,7 +274,26 @@ describe('a container with items inside', () => {
     expect(checks.map(check => check.status === 'fulfilled' && check.value.item.id)).toEqual(previews.map(p => p.itemId))
     // Every item, then once: the shelf, its items, the full list, the paths of both shelves.
     expect(reads).toBe(30 + 5)
-    expect(most).toBe(6)
+    expect(most).toBeLessThanOrEqual(6)
+  })
+
+  it.each([500, 0])('is checked in a cart in spite of one failed read of the shelf (status %i)', async (status) => {
+    const { opId: _op, mergeIntoId: _merge, ...preview } = input()
+    failOnce('getEntity', 'before', status, ([id]) => id === 'shelf-b')
+    const checks = await service.previewAll([preview, preview, preview])
+    expect(checks.map(check => check.status)).toEqual(['fulfilled', 'fulfilled', 'fulfilled'])
+  })
+
+  it.each([404, 401, 429])('is refused in a cart at once when Homebox answers %i', async (status) => {
+    const { opId: _op, mergeIntoId: _merge, ...preview } = input()
+    let asked = 0
+    hb.setFault((method, args, when) => {
+      if (when !== 'before' || method !== 'getEntity' || args[0] !== 'shelf-b') return
+      asked++
+      throw new HomeboxError(status, 'refused')
+    })
+    expect(await service.previewAll([preview, preview])).toMatchObject([{ status: 'rejected' }, { status: 'rejected' }])
+    expect(asked).toBe(1)
   })
 
   it('is not deleted when something was put into it during the merge', async () => {

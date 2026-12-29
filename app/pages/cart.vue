@@ -346,13 +346,21 @@ async function moveAll() {
 
 // ── Scanner: equipment goes into the cart, a shelf label becomes the target ─
 
+let scanSeq = 0
+let placeSeq = 0
+// A place chosen by hand is newer than every scan still being looked up.
+watch(target, () => { placeSeq = scanSeq }, { flush: 'sync' })
 useScanner(async (code) => {
+  const seq = ++scanSeq
   notice.value = null
   try {
     const found = await lookupCode(code)
     if (found.location) {
+      // Answers may come out of order: the shelf scanned last stays.
+      if (seq <= placeSeq) return
       const place = findLocation(found.location.id)
       if (place) chooseTarget(place)
+      placeSeq = seq
       return
     }
     if (found.items.length === 1) {

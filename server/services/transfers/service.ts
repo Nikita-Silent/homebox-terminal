@@ -267,7 +267,12 @@ export function createTransferService(deps: TransferServiceDeps) {
         const known = answers.get(key)
         if (known) return known
         const lane = turn++ % READS_AT_ONCE
-        const send = () => read(...args)
+        const send = () => read(...args).catch(async (error) => {
+          // One failure of a shared read would fail every line; a refusal (404, 401, 429) is an answer and stays.
+          if (!(error instanceof HomeboxError) || (error.status !== 0 && error.status < 500)) throw error
+          await new Promise(resolve => setTimeout(resolve, 100))
+          return read(...args)
+        })
         const answer = lanes[lane]!.then(send, send)
         lanes[lane] = answer
         answers.set(key, answer)

@@ -228,11 +228,17 @@ useIntervalFn(() => {
   if (!sent.value && previewError.value?.code === 'BUSY') refreshItem()
 }, 3000)
 
+let scanSeq = 0
+// A place chosen by hand is newer than every scan still being looked up.
+watch(target, () => { scanSeq++ }, { flush: 'sync' })
 /** Scanner on this screen: a shelf label picks the target, an item label opens that item. */
 useScanner(async (code) => {
+  const seq = ++scanSeq
   notice.value = null
   try {
     const found = await lookupCode(code)
+    // Answers may come out of order: only the label scanned last counts.
+    if (seq !== scanSeq) return
     if (found.location) {
       const location = findLocation(found.location.id)
       if (location) chooseTarget(location)
@@ -245,7 +251,7 @@ useScanner(async (code) => {
     notice.value = `Код «${code}» — это не этикетка полки`
   }
   catch (e) {
-    notice.value = toApiError(e).message
+    if (seq === scanSeq) notice.value = toApiError(e).message
   }
 })
 </script>

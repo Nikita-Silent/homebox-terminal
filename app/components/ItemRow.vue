@@ -23,8 +23,8 @@ const parents = computed(() => pathTo(props.item.location?.id)?.slice(0, -1) ?? 
       decorative
       class="w-16 shrink-0 self-stretch border-r-[3px] border-ink bg-wash object-cover sm:w-28"
     />
-    <span class="grid min-w-0 flex-1 grid-cols-[1fr_auto] items-center gap-x-4 gap-y-1 px-4 py-4 sm:gap-x-6 sm:px-5">
-      <span class="t-label text-2xl break-words sm:text-3xl">{{ item.name }}</span>
+    <span class="grid min-w-0 flex-1 grid-cols-[minmax(0,1fr)_auto] items-center gap-x-4 gap-y-1 px-4 py-4 break-words sm:gap-x-6 sm:px-5">
+      <span class="t-label text-2xl sm:text-3xl">{{ item.name }}</span>
       <span class="t-num row-span-2 text-right text-4xl whitespace-nowrap sm:text-5xl">
         {{ item.quantity }}<span class="t-small ml-1 align-top">шт</span>
       </span>
@@ -41,7 +41,10 @@ const parents = computed(() => pathTo(props.item.location?.id)?.slice(0, -1) ?? 
           class="flex flex-wrap gap-x-4"
         >
           <span v-if="item.assetId">UID {{ item.assetId }}</span>
-          <span v-if="item.modelNumber">{{ item.modelNumber }}</span>
+          <span
+            v-if="item.modelNumber"
+            class="min-w-0"
+          >{{ item.modelNumber }}</span>
         </span>
       </span>
     </span>

@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { HomeboxError } from '../homebox/client'
 import type { TestServer } from '../test/nitro'
 import { createTestServer, HOST } from '../test/nitro'
 
@@ -254,6 +255,34 @@ describe('photo proxy', () => {
     expect(res.headers.get('cache-control')).toBe('private, max-age=300')
   })
 
+  it('serves the photo when the file of its thumbnail is gone, and hides no other failure', async () => {
+    s.hb.addPhoto(s.ids.switches, { id: 'photo-1', type: 'image/png' })
+    s.hb.get(s.ids.switches)!.attachments = [{ id: 'photo-1', thumbnail: { id: 'gone' } }]
+    const read = s.hb.client.getAttachment
+    const attachment = vi.spyOn(s.hb.client, 'getAttachment')
+    const thumb = () => s.request('GET', `/api/items/${s.ids.switches}/image`, { cookie: staff, query: { size: 'thumb', v: 'photo-1' } })
+    const thumbnailAnswers = (status: number) => attachment.mockImplementation(async (item, id) => {
+      if (id === 'gone') throw new HomeboxError(status, `HTTP ${status}`)
+      return read(item, id)
+    })
+    for (const status of [404, 500]) {
+      thumbnailAnswers(status)
+      const res = await thumb()
+      expect(res.status).toBe(200)
+      expect(res.headers.get('content-type')).toBe('image/png')
+      expect(res.headers.get('cache-control')).toBe('private, max-age=300')
+    }
+    for (const [status, answer] of [[0, 503], [401, 502], [503, 503]] as const) {
+      thumbnailAnswers(status)
+      expect((await thumb()).status, String(status)).toBe(answer)
+    }
+    thumbnailAnswers(500)
+    s.hb.addPhoto(s.ids.switches, { id: 'photo-1', type: 'image/svg+xml' })
+    expect(await thumb()).toMatchObject({ status: 404, message: 'Вложение не является фотографией' })
+    attachment.mockRejectedValue(new HomeboxError(500, 'HTTP 500'))
+    expect((await thumb()).status).toBe(503)
+  })
+
   it('refuses SVG and other non-raster «photos»', async () => {
     for (const type of ['image/svg+xml', 'text/html', 'text/plain; charset=utf-8']) {
       s.hb.addPhoto(s.ids.switches, { id: `p-${type}`, type })
@@ -315,6 +344,14 @@ describe('transfers', () => {
       { error: { code: 'STALE', message: expect.stringContaining('Количество изменилось') } },
       { preview: { kind: 'whole', quantity: 3 } },
     ])
+    const broken = [body(s, { itemId: '..' }), lines[0], body(s, { quantity: null }), lines[2]]
+    expect((await s.request('POST', '/api/transfers/previews', { cookie: staff, body: broken })).body).toMatchObject([
+      { error: { code: 'VALIDATION', message: expect.stringContaining('itemId') } },
+      { preview: { kind: 'split', quantity: 1 } },
+      { error: { code: 'VALIDATION', message: expect.stringContaining('quantity') } },
+      { preview: { kind: 'whole', quantity: 3 } },
+    ])
+    expect(await s.request('POST', '/api/transfers/previews', { cookie: staff, body: Array(101).fill(lines[0]) })).toMatchObject({ status: 422, code: 'VALIDATION' })
     expect(await s.request('POST', '/api/transfers/previews', { cookie: staff, body: [] })).toMatchObject({ status: 422, code: 'VALIDATION' })
   })
 
