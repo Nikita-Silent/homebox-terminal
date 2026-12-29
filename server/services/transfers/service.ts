@@ -1,4 +1,4 @@
-import type { HbEntity } from '../../homebox/types'
+import type { HbEntity, HbEntityList } from '../../homebox/types'
 import type {
   Actor,
   JournalEntry,
@@ -51,6 +51,8 @@ const COPY_WAIT_MS = 120_000
 /** Homebox answers 500 («database is locked») when requests coincide; a moment later the step goes through. */
 const STEP_TRIES = 5
 const MAX_SERVER_ERRORS = 5
+/** How long a question about an operation waits for its request to be accepted or refused. */
+const RESULT_WAIT_MS = 10_000
 
 /**
  * Records with quantity 1 are individually tracked units with their own history and are never
@@ -141,10 +143,20 @@ export function createTransferService(deps: TransferServiceDeps) {
     if (journal.listByStatus('pending').some(record => touches(record).some(id => ids.includes(id)))) throw busy()
   }
 
+  const listAll = () => homebox.listItems({ includeArchived: true })
+
+  let listing: Promise<HbEntityList> | null = null
+  /** A cart checks all its lines at once: previews that coincide share one reading of the full list. */
+  function listAllShared() {
+    return listing ??= listAll().finally(() => {
+      listing = null
+    })
+  }
+
   /** `children` holds only locations; Items inside an Item are found by their parent in the full list. */
-  async function hasContents(entity: HbEntity) {
+  async function hasContents(entity: HbEntity, readAll = listAll) {
     if (entity.children?.length) return true
-    const list = await homebox.listItems({ includeArchived: true })
+    const list = await readAll()
     return (list.items ?? []).some(item => item.parent?.id === entity.id)
   }
 
@@ -160,6 +172,7 @@ export function createTransferService(deps: TransferServiceDeps) {
     const hasModel = Boolean(source.modelNumber.trim())
     const ids = (list.items ?? [])
       .filter(item => item.id !== source.id && item.parent?.id === targetId && !item.archived && !item.entityType.isLocation)
+      .filter(item => !MARKED.test(item.name))
       .filter(isQuantityTracked)
       // Summaries carry no model number; without a model the exact name decides, so skip the extra reads.
       .filter(item => hasModel || item.name.trim() === source.name.trim())
@@ -173,7 +186,7 @@ export function createTransferService(deps: TransferServiceDeps) {
    * Checks that apply to both preview and execution. Returns whether the whole Item moves and
    * whether it may be merged: only a quantity-tracked record that is not a container.
    */
-  async function validate(input: TransferPreviewInput, source: HbEntity, target: HbEntity) {
+  async function validate(input: TransferPreviewInput, source: HbEntity, target: HbEntity, readAll = listAll) {
     if (!Number.isInteger(input.quantity) || input.quantity < 0) {
       throw new TransferError('VALIDATION', 'Количество должно быть целым положительным числом')
     }
@@ -192,7 +205,7 @@ export function createTransferService(deps: TransferServiceDeps) {
 
     const whole = input.quantity === source.quantity
     const quantityTracked = isQuantityTracked(source)
-    if (whole) return { whole, canMerge: quantityTracked && !await hasContents(source) }
+    if (whole) return { whole, canMerge: quantityTracked && !await hasContents(source, readAll) }
 
     if (input.quantity < 1) {
       throw new TransferError('VALIDATION', 'Количество должно быть не меньше 1')
@@ -203,7 +216,7 @@ export function createTransferService(deps: TransferServiceDeps) {
     if (!Number.isInteger(source.quantity)) {
       throw new TransferError('VALIDATION', 'В Homebox указано дробное количество; такое оборудование можно переместить только целиком')
     }
-    if (await hasContents(source)) {
+    if (await hasContents(source, readAll)) {
       throw new TransferError('VALIDATION', 'Внутри оборудования есть другие предметы; его можно переместить только целиком')
     }
     return { whole, canMerge: quantityTracked }
@@ -223,7 +236,7 @@ export function createTransferService(deps: TransferServiceDeps) {
   async function preview(input: TransferPreviewInput): Promise<TransferPreview> {
     refuseBusy([input.itemId])
     const [source, target] = await Promise.all([loadItem(input.itemId), loadLocation(input.targetLocationId)])
-    const { whole, canMerge } = await validate(input, source, target)
+    const { whole, canMerge } = await validate(input, source, target, listAllShared)
     const candidates = canMerge ? await findMergeCandidates(source, target.id) : []
     if (!whole && !candidates.length) refuseLongName(source)
     const suggestedMergeIntoId = candidates.length === 1 ? candidates[0]!.id : null
@@ -318,8 +331,9 @@ export function createTransferService(deps: TransferServiceDeps) {
         )
       }
     }
-    else {
-      check?.(current)
+    // Also before a repeated request: meanwhile a person may have moved the record or archived it.
+    check?.(current)
+    if (state.status !== 'sent') {
       const after = current.quantity + delta
       if (after < 0) {
         throw new NeedsAttention(`У «${current.name}» осталось ${current.quantity} шт. — недостаточно для перемещения`)
@@ -394,7 +408,7 @@ export function createTransferService(deps: TransferServiceDeps) {
 
   async function findCopy(record: TransferRecord) {
     const marker = copyMarker(record.opId)
-    const list = await homebox.listItems({ q: `hbt:${record.opId}`, pageSize: 10 })
+    const list = await homebox.listItems({ q: `hbt:${record.opId}`, includeArchived: true, pageSize: 10 })
     return (list.items ?? []).filter(item => item.name.startsWith(marker))
   }
 
@@ -418,6 +432,7 @@ export function createTransferService(deps: TransferServiceDeps) {
         if (state.status === 'sent' && !record.copyId) {
           const found = await findCopy(record)
           if (found.length > 1) throw new NeedsAttention('Найдено несколько копий, созданных этой операцией')
+          if (found[0]?.archived) throw new NeedsAttention('Новую запись этой операции отправили в архив Homebox')
           if (found.length === 1) {
             record.copyId = found[0]!.id
             record.copyAssetId = found[0]!.assetId
@@ -476,6 +491,7 @@ export function createTransferService(deps: TransferServiceDeps) {
           if (target.parent?.id !== plan.targetLocationId) {
             throw new NeedsAttention(`«${target.name}» больше не находится в целевой локации`)
           }
+          if (target.archived) throw new NeedsAttention(`«${target.name}» отправили в архив Homebox`)
         })
         return
       }
@@ -660,7 +676,22 @@ export function createTransferService(deps: TransferServiceDeps) {
     })
   }
 
-  function getResult(opId: string): TransferResult | null {
+  /**
+   * What became of an operation; `null` — the server has not accepted it. Its request may be still
+   * reading from Homebox before it gets into the journal, so «no such operation» waits for it to end.
+   */
+  async function getResult(opId: string): Promise<TransferResult | null> {
+    if (!journal.get(opId)) {
+      let timer: ReturnType<typeof setTimeout> | undefined
+      const settled = await Promise.race([
+        withLocks([`op:${opId}`], async () => true),
+        new Promise<false>((resolve) => {
+          timer = setTimeout(() => resolve(false), RESULT_WAIT_MS)
+        }),
+      ])
+      clearTimeout(timer)
+      if (!settled) throw new TransferError('BUSY', 'Перемещение ещё проверяется по Homebox. Подождите.')
+    }
     const record = journal.get(opId)
     if (!record) return null
     // Results stored before sign-in existed lack who/when.

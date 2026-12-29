@@ -101,6 +101,11 @@ describe('Homebox client', () => {
     await expect(client.getLocationTree()).rejects.toMatchObject({ status: 502, message: 'Bad Gateway', isNotFound: false })
   })
 
+  it('does not take a 404 of a proxy for a missing record', async () => {
+    const { client } = setup(() => new Response('404 page not found', { status: 404 }))
+    await expect(client.getEntity('x')).rejects.toMatchObject({ status: 0, isNotFound: false })
+  })
+
   it('reports an answer that was cut off as status 0: the write may have been applied', async () => {
     const { client } = setup(() => new Response('{"id":"x","quan', { status: 200, headers: { 'content-type': 'application/json' } }))
     await expect(client.patchEntity({ id: 'x', quantity: 2 })).rejects.toMatchObject({ name: 'HomeboxError', status: 0 })

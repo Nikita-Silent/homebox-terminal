@@ -30,9 +30,9 @@ async function ensureStaff(request: APIRequestContext) {
   await request.post('/api/auth/logout', { data: {} })
 }
 
-/** Signs in through the sign-in screen: tap your name, type the PIN on the keypad. */
-export async function signIn(page: Page, who: { name: string, pin: string } = STAFF, path = '/') {
-  await page.goto(path)
+/** Signs in through the sign-in screen: tap your name, type the PIN on the keypad. `null` — the screen is already open: the page is not reloaded. */
+export async function signIn(page: Page, who: { name: string, pin: string } = STAFF, path: string | null = '/') {
+  if (path !== null) await page.goto(path)
   await expect(page.getByRole('heading', { name: 'Кто работает?' })).toBeVisible()
   await page.getByRole('button', { name: who.name, exact: true }).click()
   const keypad = page.getByRole('group', { name: 'Клавиатура PIN' })

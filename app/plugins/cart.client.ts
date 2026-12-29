@@ -9,8 +9,11 @@ const key = (userId: string) => `hbt:cart:${userId}`
 export default defineNuxtPlugin(() => {
   const { user } = useAuth()
   const { lines } = useCart()
+  /** Whose cart is loaded: a change made just before a sign-in or sign-out is still saved as theirs. */
+  let owner: string | null = null
 
   watch(() => user.value?.id ?? null, (userId) => {
+    owner = userId
     let saved: CartLine[] = []
     if (userId) {
       try {
@@ -24,11 +27,10 @@ export default defineNuxtPlugin(() => {
   }, { immediate: true })
 
   watch(lines, (value) => {
-    const userId = user.value?.id
-    if (!userId) return
+    if (!owner) return
     try {
-      if (value.length) localStorage.setItem(key(userId), JSON.stringify(value))
-      else localStorage.removeItem(key(userId))
+      if (value.length) localStorage.setItem(key(owner), JSON.stringify(value))
+      else localStorage.removeItem(key(owner))
     }
     catch {
       // Private mode or full storage: the cart still works for this page session.

@@ -87,6 +87,35 @@ test.describe('moving equipment', () => {
     expect((await hb.get(ties.id)).quantity).toBe(9)
   })
 
+  test('a move with a lost answer is remembered after a reload and on other screens', async ({ page, hb, uniq }) => {
+    const from = await hb.location(uniq('Полка А'))
+    const to = await hb.location(uniq('Полка Б'))
+    const ties = await hb.item(uniq('Стяжки'), from.id, 10)
+    const other = await hb.item(uniq('Кабель'), from.id, 5)
+
+    await signIn(page, undefined, `/item/${ties.id}/move?to=${to.id}`)
+    await expect(page.getByText('Появится новая запись.')).toBeVisible()
+    let down = true
+    await page.route('**/api/transfers', async (route) => {
+      await route.fetch()
+      await route.fulfill({ status: 502 })
+    })
+    await page.route('**/api/transfers/*-*', route => down ? route.fulfill({ status: 502 }) : route.fallback())
+    await page.getByRole('button', { name: 'Подтвердить' }).click()
+    await expect(page.getByText('Проверяем, выполнено ли')).toBeVisible()
+    await page.reload()
+    await expect(page.getByText('Проверяем, выполнено ли')).toBeVisible()
+    await expect(page.getByRole('button', { name: 'Проверяем…' })).toBeDisabled()
+
+    await scan(page, label.item(other.id))
+    await expect(page).toHaveURL(new RegExp(`/item/${other.id}$`))
+    down = false
+    await page.getByRole('link', { name: 'Корзина: 1' }).click()
+    await expect(page.getByText('Перемещено: 1')).toBeVisible()
+    expect((await hb.get(ties.id)).quantity).toBe(9)
+    expect((await hb.itemsIn(to.id)).map(i => i.quantity)).toEqual([1])
+  })
+
   test('a box with items inside moves only as a whole', async ({ page, hb, uniq }) => {
     const from = await hb.location(uniq('Полка А'))
     const to = await hb.location(uniq('Полка Б'))

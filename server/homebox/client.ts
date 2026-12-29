@@ -56,15 +56,10 @@ export function createHomeboxClient(options: HomeboxClientOptions) {
     }
 
     if (!response.ok) {
-      let message = response.statusText
-      try {
-        const data = await response.json() as { error?: string }
-        message = data.error ?? message
-      }
-      catch {
-        // Non-JSON error body; keep the status text.
-      }
-      throw new HomeboxError(response.status, message)
+      const data = await response.json().catch(() => null) as { error?: string } | null
+      // Homebox explains its 404 in JSON. Any other comes from a proxy in front of it and says nothing about the record.
+      if (response.status === 404 && !data?.error) throw new HomeboxError(0, 'Homebox is unreachable: 404 from a proxy')
+      throw new HomeboxError(response.status, data?.error ?? response.statusText)
     }
     return response
   }

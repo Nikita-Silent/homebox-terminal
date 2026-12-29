@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import type { ItemDetail, LocationNode, TransferInput, TransferPreview, TransferResult } from '#shared/types/terminal'
+import type { ItemDetail, LocationNode, TransferPreview, TransferResult } from '#shared/types/terminal'
 import type { PickedLocation } from '~/components/LocationPicker.vue'
 import { ArrowDown, ArrowRight, Check, RefreshCw, ScanBarcode } from '@lucide/vue'
 
@@ -12,6 +12,7 @@ const [{ data: item, error: itemError, refresh: refreshItem }, { data: tree, err
 ])
 
 const { recent, remember } = useRecentLocations()
+const cart = useCart()
 
 const target = ref<PickedLocation | null>(null)
 const quantity = ref(1)
@@ -24,8 +25,17 @@ const previewLoading = ref(false)
 const submitting = ref(false)
 const submitError = ref<ApiError | null>(null)
 const notice = ref<string | null>(null)
-/** Sent, and the answer has not come yet: until it is known, this very request is the only one to repeat. */
-const sent = ref<TransferInput | null>(null)
+/**
+ * Sent, and the answer has not come yet: until it is known, this very request is the only one to repeat.
+ * Kept in the employee's cart, so it outlives a reload, a sign-out and leaving this screen.
+ */
+const sent = computed(() => cart.lines.value.find(line => line.item.id === id.value)?.sent ?? null)
+/** The record was waiting in the cart before this move: its line stays there afterwards. */
+let inCart = false
+let left = false
+onBeforeUnmount(() => {
+  left = true
+})
 /** The answer was lost and the server says it has no such operation. */
 const missing = ref(false)
 
@@ -55,8 +65,9 @@ watch(item, (value) => {
   if (value && value.quantity <= 1) quantity.value = value.quantity
 }, { immediate: true })
 
+if (sent.value) quantity.value = sent.value.quantity
 watch(tree, () => {
-  const to = typeof route.query.to === 'string' ? route.query.to : null
+  const to = sent.value ? sent.value.targetLocationId : typeof route.query.to === 'string' ? route.query.to : null
   if (to && !target.value) target.value = findLocation(to)
 }, { immediate: true })
 
@@ -146,25 +157,28 @@ async function confirm() {
   submitting.value = true
   submitError.value = null
   missing.value = false
-  const repeated = !!sent.value
-  sent.value ??= {
-    opId: uuidV4(),
-    itemId: item.value.id,
-    targetLocationId: target.value.id,
-    quantity: quantity.value,
-    expectedQuantity: item.value.quantity,
-    expectedLocationId: currentId.value,
-    mergeIntoId: mergeIntoId.value,
+  if (!sent.value) {
+    inCart = cart.has(item.value.id)
+    cart.markSent(item.value, {
+      opId: uuidV4(),
+      itemId: item.value.id,
+      targetLocationId: target.value.id,
+      quantity: quantity.value,
+      expectedQuantity: item.value.quantity,
+      expectedLocationId: currentId.value,
+      mergeIntoId: mergeIntoId.value,
+    })
   }
+  const body = sent.value!
   try {
-    await finish(await sendTransfer(sent.value, repeated))
+    await finish(await sendTransfer(body))
   }
   catch (e) {
     const err = toApiError(e)
-    if (err.code === 'NETWORK') return
+    if (err.code === 'NETWORK' || gone(body.opId)) return
     submitError.value = err
     // A definite rejection means nothing changed: the next attempt is a new operation.
-    sent.value = null
+    forget()
     if (err.code === 'STALE') await refreshItem()
   }
   finally {
@@ -172,14 +186,29 @@ async function confirm() {
   }
 }
 
+/** The employee has left this screen or signed out: the move stays in their cart, which tells how it ended. */
+const gone = (opId: string) => left || sent.value?.opId !== opId
+
+function forget() {
+  const line = cart.lines.value.find(line => line.item.id === id.value)
+  if (inCart && line) line.sent = undefined
+  else cart.remove(id.value)
+}
+
 async function finish(result: TransferResult) {
+  if (gone(result.opId)) return
+  // No second press while the result opens.
+  submitting.value = true
   useState<TransferResult | null>(`transfer:${result.opId}`).value = result
   if (target.value && result.status !== 'failed') remember({ id: target.value.id, name: target.value.name, path: target.value.path })
+  forget()
   await navigateTo(`/result/${result.opId}`)
 }
 
-useIntervalFn(async () => {
-  if (!sent.value || missing.value || submitting.value) return
+let checking = false
+async function checkSent() {
+  if (!sent.value || missing.value || submitting.value || checking) return
+  checking = true
   try {
     const result = await findTransfer(sent.value.opId)
     if (result) await finish(result)
@@ -188,6 +217,15 @@ useIntervalFn(async () => {
   catch {
     // The server cannot be asked yet; the next tick tries again.
   }
+  finally {
+    checking = false
+  }
+}
+onMounted(checkSent)
+useIntervalFn(() => {
+  checkSent()
+  // The earlier operation on this record ends by itself and changes it: read it anew, the preview follows.
+  if (!sent.value && previewError.value?.code === 'BUSY') refreshItem()
 }, 3000)
 
 /** Scanner on this screen: a shelf label picks the target, an item label opens that item. */

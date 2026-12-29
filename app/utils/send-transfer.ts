@@ -1,7 +1,5 @@
 import type { TransferInput, TransferResult } from '#shared/types/terminal'
 
-const post = (body: TransferInput) => $fetch<TransferResult>('/api/transfers', { method: 'POST', body })
-
 /** What became of an operation; `null` when the server has not accepted it. Rejects as «NETWORK» while that is unknown. */
 export async function findTransfer(opId: string): Promise<TransferResult | null> {
   try {
@@ -14,20 +12,26 @@ export async function findTransfer(opId: string): Promise<TransferResult | null>
 }
 
 /**
- * Sends a transfer. A lost answer does not mean that nothing happened: the server is asked about the
- * operation first, and only one it never accepted is sent again, with the same `opId`.
- * `repeated`: an earlier answer to this very request was lost. A «NETWORK» failure leaves the outcome unknown.
+ * Sends a transfer. A lost answer or a failure inside the server does not mean that nothing happened:
+ * the server is asked about the operation first, and only a request it never got is sent again, with the
+ * same `opId`. A «NETWORK» failure leaves the outcome unknown; after any other nothing was changed.
  */
-export async function sendTransfer(body: TransferInput, repeated = false): Promise<TransferResult> {
-  if (!repeated) {
+export async function sendTransfer(body: TransferInput): Promise<TransferResult> {
+  const { user } = useAuth()
+  const sender = user.value?.id
+  for (let repeated = false; ; repeated = true) {
     try {
-      return await post(body)
+      return await $fetch<TransferResult>('/api/transfers', { method: 'POST', body })
     }
     catch (e) {
-      if (toApiError(e).code !== 'NETWORK') throw e
+      const { code } = toApiError(e)
+      if (code !== 'NETWORK' && code !== 'INTERNAL') throw e
+      const found = await findTransfer(body.opId)
+      if (found) return found
+      // Another employee may have signed in meanwhile: the move must not be made in their name.
+      if (repeated || code === 'INTERNAL' || user.value?.id !== sender) throw e
     }
   }
-  return await findTransfer(body.opId) ?? await post(body)
 }
 
 /** What the employee sees while the outcome is unknown (`missing`: the server says it has no such operation). */

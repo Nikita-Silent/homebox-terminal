@@ -6,7 +6,10 @@ export interface CartLine {
   /** Snapshot of the item as the employee last saw it; refreshed when the cart opens. */
   item: ItemSummary
   quantity: number
-  /** Sent, and the answer has not come yet. Survives a page reload, so the line is never moved twice. */
+  /**
+   * Sent, and the answer has not come yet. Survives a page reload, so the line is never moved twice.
+   * A move from the item's own screen waits for its answer here too.
+   */
   sent?: TransferInput
 }
 
@@ -25,6 +28,13 @@ export function useCart() {
     // Quantity-tracked records start at 1 piece: taking everything must be a deliberate choice.
     lines.value = [...lines.value, { item, quantity: item.quantity > 1 ? 1 : item.quantity }]
     return 'added'
+  }
+
+  /** Remembers a move as sent. A record that is not in the cart joins it, even a full one, until the answer comes. */
+  function markSent(item: ItemSummary, sent: TransferInput) {
+    const line = lines.value.find(line => line.item.id === item.id)
+    if (line) line.sent = sent
+    else lines.value = [...lines.value, { item, quantity: sent.quantity, sent }]
   }
 
   function remove(itemId: string) {
@@ -47,5 +57,5 @@ export function useCart() {
   const count = computed(() => lines.value.length)
   const has = (itemId: string) => lines.value.some(line => line.item.id === itemId)
 
-  return { lines, count, add, remove, clear, restore, has }
+  return { lines, count, add, markSent, remove, clear, restore, has }
 }

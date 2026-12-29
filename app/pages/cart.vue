@@ -17,6 +17,7 @@ interface LineState {
   moving: boolean
 }
 
+const { user } = useAuth()
 const { lines, count, add, remove, clear, restore } = useCart()
 const { recent, remember } = useRecentLocations()
 const { data: tree } = await useFetch<LocationNode[]>('/api/locations/tree')
@@ -27,6 +28,14 @@ const highlighted = ref<string | null>(null)
 const state = reactive<Record<string, LineState>>({})
 const moving = ref(false)
 const finished = ref<TransferResult[]>([])
+
+/** The page is closed or its employee has signed out: what is still under way must not touch the cart or send anything. */
+const owner = user.value?.id
+let left = false
+onBeforeUnmount(() => {
+  left = true
+})
+const gone = () => left || user.value?.id !== owner
 
 function forget(itemId: string) {
   remove(itemId)
@@ -88,9 +97,9 @@ function findLocation(locationId: string): PickedLocation | null {
 }
 
 /** What the employee sees must be what Homebox has now: re-read every item when the cart opens. */
-async function refreshItems() {
-  const gone: string[] = []
-  await Promise.all(lines.value.filter(line => !line.sent).map(async (line) => {
+async function refreshItems(open = lines.value.filter(line => !line.sent)) {
+  const vanished: CartLine[] = []
+  await Promise.all(open.map(async (line) => {
     try {
       const fresh = await $fetch<ItemDetail>(`/api/items/${line.item.id}`)
       line.item = fresh
@@ -98,27 +107,31 @@ async function refreshItems() {
       if (fresh.quantity <= 1) line.quantity = fresh.quantity
     }
     catch (e) {
-      if (toApiError(e).code === 'NOT_FOUND') gone.push(line.item.name)
+      if (toApiError(e).code === 'NOT_FOUND') vanished.push(line)
     }
   }))
-  if (gone.length) {
-    lines.value = lines.value.filter(line => !gone.includes(line.item.name))
-    notice.value = `Убрано из корзины, в Homebox больше нет: ${gone.join(', ')}`
+  if (vanished.length && !gone()) {
+    for (const line of vanished) forget(line.item.id)
+    notice.value = `Убрано из корзины, в Homebox больше нет: ${vanished.map(line => line.item.name).join(', ')}`
   }
 }
-onMounted(refreshItems)
+onMounted(() => refreshItems())
 
 // ── Lines whose answer was lost ─────────────────────────────────────────────
 
 /** Sent, and nobody knows yet whether it was done: the line must not be sent as a new operation. */
 const unsure = computed(() => lines.value.filter(line => line.sent && !lineState(line.item.id).missing))
 
+/** Why lines of the last run stayed. A new check of the cart clears their errors, so the reasons are kept apart. */
+const failures = ref<string[]>([])
+const failuresText = () => failures.value.length ? `Не перемещено: ${failures.value.join('; ')}` : null
+
 /** Takes a finished line out of the cart; a failed one stays, free to be sent anew. */
 function settle(line: CartLine, result: TransferResult) {
   useState<TransferResult | null>(`transfer:${result.opId}`).value = result
   if (result.status === 'failed') {
     line.sent = undefined
-    lineState(line.item.id).error = { code: 'INTERNAL', message: result.message ?? 'Не выполнено' }
+    failures.value.push(`«${line.item.name}» — ${result.message ?? 'не выполнено'}`)
     return
   }
   finished.value = [...finished.value, result]
@@ -132,12 +145,14 @@ async function checkUnsure() {
   try {
     for (const line of unsure.value) {
       const result = await findTransfer(line.sent!.opId)
-      notice.value = result?.status === 'failed' ? `Не перемещено: «${line.item.name}» — ${result.message}` : null
+      if (gone()) return
       if (result) settle(line, result)
       else lineState(line.item.id).missing = true
     }
+    notice.value = null
     await refreshItems()
     await previewAll()
+    notice.value = [notice.value, failuresText()].filter(Boolean).join('. ') || null
   }
   catch {
     // The server cannot be asked yet; the next tick tries again.
@@ -146,7 +161,10 @@ async function checkUnsure() {
     checking = false
   }
 }
-useIntervalFn(checkUnsure, 3000)
+useIntervalFn(() => {
+  checkUnsure()
+  recheckBusy()
+}, 3000)
 onMounted(() => {
   const sent = lines.value.find(line => line.sent)?.sent
   if (sent) target.value ??= findLocation(sent.targetLocationId)
@@ -156,12 +174,11 @@ onMounted(() => {
 // ── Preview of every line against the chosen place ──────────────────────────
 
 let previewSeq = 0
-async function previewAll() {
+async function previewAll(open = lines.value.filter(line => !line.sent)) {
   // Lines leave the cart while moving; the remaining ones are re-checked once the run ends.
   if (moving.value) return
   const seq = ++previewSeq
   const place = target.value
-  const open = lines.value.filter(line => !line.sent)
   for (const line of open) {
     const s = lineState(line.item.id)
     s.preview = null
@@ -196,7 +213,17 @@ async function previewAll() {
   }))
 }
 
-const debouncedPreview = useDebounceFn(previewAll, 250)
+/** «Подождите и повторите»: an earlier operation on the record ends by itself, and its line is checked again. */
+async function recheckBusy() {
+  const open = lines.value.filter(line => !line.sent)
+  if (moving.value || open.some(line => lineState(line.item.id).loading)) return
+  const busy = open.filter(line => lineState(line.item.id).error?.code === 'BUSY')
+  if (!busy.length) return
+  await refreshItems(busy)
+  await previewAll(busy)
+}
+
+const debouncedPreview = useDebounceFn(() => previewAll(), 250)
 watch(
   () => [target.value?.id, lines.value.map(l => `${l.item.id}:${l.quantity}:${l.item.quantity}`).join(',')],
   () => debouncedPreview(),
@@ -204,6 +231,7 @@ watch(
 
 function chooseTarget(place: PickedLocation) {
   notice.value = null
+  failures.value = []
   finished.value = []
   target.value = place
 }
@@ -255,12 +283,12 @@ async function moveAll() {
   notice.value = null
   const place = target.value
   finished.value = []
+  failures.value = []
 
   for (const line of [...lines.value]) {
     const s = lineState(line.item.id)
     s.moving = true
     s.missing = false
-    const repeated = !!line.sent
     line.sent ??= {
       opId: uuidV4(),
       itemId: line.item.id,
@@ -271,12 +299,17 @@ async function moveAll() {
       mergeIntoId: s.mergeIntoId,
     }
     try {
-      settle(line, await sendTransfer(line.sent, repeated))
+      const result = await sendTransfer(line.sent)
+      if (gone()) return
+      settle(line, result)
     }
     catch (e) {
-      s.error = toApiError(e)
+      // The line keeps `sent`: on the next visit the cart finds out how it ended.
+      if (gone()) return
+      const error = toApiError(e)
       // No answer and nobody to ask: the other lines wait until the server is back.
-      if (s.error.code === 'NETWORK') break
+      if (error.code === 'NETWORK') break
+      failures.value.push(`«${line.item.name}» — ${error.message}`)
       // A definite rejection changed nothing: a retry is a new operation.
       line.sent = undefined
     }
@@ -291,7 +324,6 @@ async function moveAll() {
   if (done.length) remember({ id: place.id, name: place.name, path: place.path })
   if (lines.value.length) {
     const total = done.length + lines.value.length
-    const reasons = lines.value.filter(line => !line.sent).map(line => `«${line.item.name}» — ${lineState(line.item.id).error?.message ?? 'не выполнено'}`)
     // What failed is re-read and re-checked, so the employee sees today's numbers before retrying.
     await refreshItems()
     await previewAll()
@@ -299,7 +331,7 @@ async function moveAll() {
     notice.value = [
       `Перемещено ${moved} из ${total}.`,
       unsure.value.length && `Проверяется: ${unsure.value.length}.`,
-      reasons.length && `Не перемещено: ${reasons.join('; ')}`,
+      failuresText(),
     ].filter(Boolean).join(' ')
   }
 }

@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises } from '@vue/test-utils'
 import { mountPage as mountSuspended, scan, settle } from '~/test/mount'
 import type { TransferInput, TransferPreview, TransferResult } from '#shared/types/terminal'
-import { item, signInAs, staff, tree } from '~/test/fixtures'
+import { admin, item, signInAs, staff, tree } from '~/test/fixtures'
 import CartPage from './cart.vue'
 import LoginPage from './login.vue'
 import MovePage from './item/[id]/move.vue'
@@ -351,15 +351,133 @@ describe('cart page', () => {
       expect(useCart().count.value).toBe(0)
       expect(server.posts).toHaveLength(0)
     })
+
+    it('keeps checking while the server is still busy with the request', async () => {
+      const body = { opId: 'slow', itemId: 'b', targetLocationId: 'shelf2', quantity: 1, expectedQuantity: 40, expectedLocationId: 'shelf', mergeIntoId: null }
+      line()!.sent = body
+      server.accept(body)
+      server.accepting = true
+      const page = await mountSuspended(CartPage)
+      await settle()
+      expect(page.text()).toContain('Проверяем, выполнено ли')
+      server.accepting = false
+      await settle(3200)
+      expect(page.text()).toContain('Перемещено: 1')
+    }, 10_000)
+
+    it('keeps the reason of a refused line when another line is found', async () => {
+      useCart().add(item('a'))
+      const page = await openWithClips()
+      server.refuse.a = [409, 'STALE', 'Количество изменилось']
+      server.loseAnswers = 1
+      server.down = true
+      useCart().lines.value.reverse()
+      await moveButton(page).trigger('click')
+      await settle()
+      expect(page.text()).toContain('Не перемещено: «Item a» — Количество изменилось')
+      server.down = false
+      await settle(3300)
+      expect(page.text()).toContain('Перемещено: 1')
+      expect(page.text()).toContain('Не перемещено: «Item a» — Количество изменилось')
+    }, 10_000)
+
+    it('after an internal failure asks whether the move was made, and shows the reason when it was not', async () => {
+      const page = await openWithClips()
+      server.refuse.b = [500, 'INTERNAL', 'Внутренняя ошибка сервера']
+      await moveButton(page).trigger('click')
+      await settle(500)
+      expect(page.text()).toContain('Не перемещено: «Item b» — Внутренняя ошибка сервера')
+      expect(line()!.sent).toBeUndefined()
+
+      server.refuse = {}
+      server.failAfter = true
+      await moveButton(page).trigger('click')
+      await settle()
+      expect(page.text()).toContain('Перемещено: 1')
+      expect(server.posts).toHaveLength(2)
+    })
+  })
+
+  describe('left while a move is under way', () => {
+    let server: ReturnType<typeof losingServer>
+    async function pressAndHold() {
+      server = losingServer()
+      const release = server.hold()
+      useCart().add(item('a'))
+      useCart().add(item('b', 40))
+      const page = await mountSuspended(CartPage)
+      scan('SHELF2')
+      await settle(500)
+      await moveButton(page).trigger('click')
+      await vi.waitFor(() => expect(server.posts).toHaveLength(1))
+      return { page, release }
+    }
+
+    it('stops when the employee signs out: the next one neither sends nor loses anything', async () => {
+      const { release } = await pressAndHold()
+      signInAs(null)
+      await settle(0)
+      signInAs(admin)
+      await settle(0)
+      useCart().add(item('a'))
+      release()
+      await settle()
+      expect(server.posts.map(p => p.itemId)).toEqual(['a'])
+      expect(useCart().lines.value.map(l => l.item.id)).toEqual(['a'])
+      useCart().clear()
+      signInAs(staff)
+      await settle(0)
+      expect(useCart().lines.value.map(l => [l.item.id, !!l.sent])).toEqual([['a', true], ['b', false]])
+    })
+
+    it('stops when the page is closed, and tells how it ended on the next visit', async () => {
+      const { page, release } = await pressAndHold()
+      page.unmount()
+      useCart().remove('b')
+      release()
+      await settle()
+      expect(server.posts.map(p => p.itemId)).toEqual(['a'])
+      const again = await mountSuspended(CartPage)
+      await settle()
+      expect(again.text()).toContain('Перемещено: 1')
+      expect(useCart().count.value).toBe(0)
+    })
+  })
+
+  it('checks a line again by itself once the earlier move of the record is over', async () => {
+    previews.a = { error: [409, 'BUSY', 'Предыдущее перемещение ещё не закончено'] }
+    useCart().add(item('a'))
+    const page = await mountSuspended(CartPage)
+    scan('SHELF2')
+    await settle(500)
+    expect(moveButton(page).attributes('disabled')).toBeDefined()
+    previews.a = preview('a', { kind: 'whole' })
+    await settle(3300)
+    expect(moveButton(page).attributes('disabled')).toBeUndefined()
+  }, 10_000)
+
+  it('removes only the record that is gone, not another one with the same name', async () => {
+    registerEndpoint('/api/items/a', () => {
+      throw createError({ statusCode: 404, data: { code: 'NOT_FOUND', message: 'Не найдено' } })
+    })
+    registerEndpoint('/api/items/c', () => ({ ...item('c', 1, { name: 'Крокодилы' }), locationPath: [] }))
+    useCart().add(item('a', 1, { name: 'Крокодилы' }))
+    useCart().add(item('c', 1, { name: 'Крокодилы' }))
+    const page = await mountSuspended(CartPage)
+    await settle()
+    expect(page.text()).toContain('в Homebox больше нет: Крокодилы')
+    expect(useCart().lines.value.map(l => l.item.id)).toEqual(['c'])
   })
 })
 
 /** The terminal server behind a bad connection: it does the work, but its answers may not arrive. */
 function losingServer() {
   const operations = new Map<string, TransferResult>()
+  let held = Promise.resolve()
   /** Endpoints match by the exact address, so every operation gets its own. */
   const answerAbout = (opId: string) => registerEndpoint(`/api/transfers/${opId}`, () => {
     if (server.down) throw createError({ statusCode: 502 })
+    if (server.accepting) throw createError({ statusCode: 409, data: { code: 'BUSY', message: 'Ещё проверяется' } })
     const result = operations.get(opId)
     if (!result) throw createError({ statusCode: 404, data: { code: 'NOT_FOUND', message: 'Операция не найдена' } })
     return result
@@ -371,6 +489,20 @@ function losingServer() {
     dropRequests: 0,
     /** Questions about operations get no answer either. */
     down: false,
+    /** The server is still reading from Homebox and cannot say yet whether it takes the operation. */
+    accepting: false,
+    /** Moves of these items are refused, and nothing is done. */
+    refuse: {} as Record<string, [status: number, code: string, message: string]>,
+    /** The move is made, but the server fails afterwards. */
+    failAfter: false,
+    /** Moves are not answered until the returned function is called. */
+    hold() {
+      let release!: () => void
+      held = new Promise((resolve) => {
+        release = resolve
+      })
+      return release
+    },
     posts: [] as TransferInput[],
     accept(body: TransferInput) {
       const result = { opId: body.opId, status: 'done', kind: 'split', quantity: body.quantity, source: { id: body.itemId, name: `Item ${body.itemId}` }, target: { location: { id: 'shelf2', name: 'Полка 02' }, assetId: '' }, sourceRemoved: false, actor: staff, createdAt: '', message: null } as unknown as TransferResult
@@ -383,8 +515,12 @@ function losingServer() {
     const body = await readBody(event) as TransferInput
     server.posts.push(body)
     answerAbout(body.opId)
+    await held
     if (server.dropRequests-- > 0) throw createError({ statusCode: 502 })
+    const refusal = server.refuse[body.itemId]
+    if (refusal) throw createError({ statusCode: refusal[0], data: { code: refusal[1], message: refusal[2] } })
     const result = operations.get(body.opId) ?? server.accept(body)
+    if (server.failAfter) throw createError({ statusCode: 500, data: { code: 'INTERNAL', message: 'Внутренняя ошибка сервера' } })
     if (server.loseAnswers-- > 0) throw createError({ statusCode: 502 })
     return result
   } })
@@ -395,6 +531,7 @@ describe('move page', () => {
   let posted: Record<string, unknown>[]
   beforeEach(() => {
     signInAs(staff)
+    useCart().clear()
     posted = []
     registerEndpoint('/api/items/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', () => ({ ...item('aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', 30, { name: 'Крокодилы' }), locationPath: [{ id: 'wh1', name: 'Склад 1' }, { id: 'shelf', name: 'Полка 01' }] }))
     registerEndpoint('/api/locations/tree', () => tree)
@@ -463,11 +600,92 @@ describe('move page', () => {
   }, 10_000)
 })
 
+describe('move page left while a move is under way', () => {
+  const ITEM = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'
+  let server: ReturnType<typeof losingServer>
+  beforeEach(() => {
+    signInAs(staff)
+    useCart().clear()
+    registerEndpoint(`/api/items/${ITEM}`, () => ({ ...item(ITEM, 30, { name: 'Крокодилы' }), locationPath: [] }))
+    registerEndpoint('/api/locations/tree', () => tree)
+    registerEndpoint('/api/transfers/preview', { method: 'POST', handler: async () => ({ kind: 'split', quantity: 1, mergeCandidates: [], suggestedMergeIntoId: null }) })
+    server = losingServer()
+  })
+  const path = () => useRouter().currentRoute.value.path
+  async function confirm() {
+    const page = await mountSuspended(MovePage, { route: `/item/${ITEM}/move?to=shelf2` })
+    await settle(500)
+    await page.findAll('button').find((b: { text: () => string }) => b.text().includes('Подтвердить'))!.trigger('click')
+    await vi.waitFor(() => expect(server.posts).toHaveLength(1))
+    return page
+  }
+
+  it('remembers the move after a reload, asks about it first and shows the result', async () => {
+    server.down = true
+    server.loseAnswers = 1
+    const page = await confirm()
+    await settle()
+    page.unmount()
+    const again = await mountSuspended(MovePage, { route: `/item/${ITEM}/move` })
+    await settle()
+    expect(again.text()).toContain('Проверяем, выполнено ли')
+    expect(again.text()).toContain('1 шт. → «Полка 02»')
+    server.down = false
+    await settle(3200)
+    expect(path()).toBe(`/result/${server.posts[0]!.opId}`)
+    expect(server.posts).toHaveLength(1)
+    expect(useCart().count.value).toBe(0)
+  }, 10_000)
+
+  it('opens no result over another screen; the cart tells how it ended', async () => {
+    const release = server.hold()
+    const page = await confirm()
+    page.unmount()
+    await useRouter().push('/')
+    release()
+    await settle()
+    expect(path()).toBe('/')
+    const cart = await mountSuspended(CartPage)
+    await settle()
+    expect(cart.text()).toContain('Перемещено: 1')
+    expect(useCart().count.value).toBe(0)
+  })
+
+  it('leaves the line that was already waiting in the cart', async () => {
+    useCart().add(item(ITEM, 30))
+    useCart().lines.value[0]!.quantity = 5
+    await confirm()
+    await settle()
+    expect(path()).toBe(`/result/${server.posts[0]!.opId}`)
+    expect(useCart().lines.value.map(l => [l.quantity, l.sent])).toEqual([[5, undefined]])
+  })
+
+  it('checks again by itself once the earlier move of the record is over, with fresh numbers', async () => {
+    let busy = true
+    const asked: TransferInput[] = []
+    registerEndpoint(`/api/items/${ITEM}`, () => ({ ...item(ITEM, busy ? 30 : 20), locationPath: [] }))
+    registerEndpoint('/api/transfers/preview', { method: 'POST', handler: async (event) => {
+      asked.push(await readBody(event))
+      if (busy) throw createError({ statusCode: 409, data: { code: 'BUSY', message: 'Предыдущее перемещение ещё не закончено' } })
+      return { kind: 'split', quantity: 1, mergeCandidates: [], suggestedMergeIntoId: null }
+    } })
+    const page = await mountSuspended(MovePage, { route: `/item/${ITEM}/move?to=shelf2` })
+    await settle(500)
+    const button = page.findAll('button').find((b: { text: () => string }) => b.text().includes('Подтвердить'))!
+    expect(button.attributes('disabled')).toBeDefined()
+    busy = false
+    await settle(3500)
+    expect(button.attributes('disabled')).toBeUndefined()
+    expect(asked.at(-1)).toMatchObject({ expectedQuantity: 20 })
+  }, 10_000)
+})
+
 describe('move page choices', () => {
   const ITEM = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'
   let posted: Record<string, unknown>[]
   beforeEach(() => {
     signInAs(staff)
+    useCart().clear()
     posted = []
     localStorage.setItem('hbt:recent-locations', JSON.stringify([{ id: 'shelf2', name: 'Полка 02', path: 'Склад 2 / Полка 02' }]))
     registerEndpoint(`/api/items/${ITEM}`, () => ({ ...item(ITEM, 30, { name: 'Крокодилы' }), locationPath: [] }))
@@ -487,8 +705,9 @@ describe('move page choices', () => {
       }
     } })
     registerEndpoint('/api/transfers', { method: 'POST', handler: async (event) => {
-      posted.push(await readBody(event))
-      return { opId: 'op', status: 'done' }
+      const body = await readBody(event)
+      posted.push(body)
+      return { opId: body.opId, status: 'done' }
     } })
   })
 
@@ -520,7 +739,7 @@ describe('move page choices', () => {
     await confirm.trigger('click')
     await settle()
     expect(posted).toEqual([expect.objectContaining({ mergeIntoId: 'm2', quantity: 2, targetLocationId: 'shelf2' })])
-    expect(useRouter().currentRoute.value.path).toBe('/result/op')
+    expect(useRouter().currentRoute.value.path).toBe(`/result/${posted[0]!.opId}`)
   })
 
   it('can write the quantity as a separate record instead', async () => {

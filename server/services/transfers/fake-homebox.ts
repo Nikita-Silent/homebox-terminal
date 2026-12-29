@@ -128,7 +128,9 @@ export function createFakeHomebox() {
         && (!q || matches(e, q))
         // An item with its own storage place is listed there and not in its parent.
         && (!params.parentIds?.length || params.parentIds.includes(e.locationId ?? e.parent?.id ?? '')))
-      return { items, page: 1, pageSize: params.pageSize ?? 50, total: items.length }
+      const { page = -1, pageSize = -1 } = params
+      const start = pageSize > 0 ? (Math.max(page, 1) - 1) * pageSize : 0
+      return { items: pageSize > 0 ? items.slice(start, start + pageSize) : items, page, pageSize, total: items.length }
     }),
 
     getPath: id => call('getPath', [id], () => {

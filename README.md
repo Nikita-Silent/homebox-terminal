@@ -163,6 +163,8 @@ docs/                особенности Homebox API, спецификаци�
 
 ### Обновление Homebox
 
+Перед обновлением терминала или Homebox в журнале не должно быть незавершённых операций (статус «Завершается»).
+
 1. Поменять `image` в `docker-compose.homebox.yml` и `docker-compose.e2e.yml`.
 2. Прогнать `pnpm test:e2e`.
 3. Сверить swagger новой версии с `docs/homebox-0.27.0-swagger.json`, поправить `docs/homebox-api-notes.md`.

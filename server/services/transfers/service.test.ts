@@ -231,6 +231,26 @@ describe('a container with items inside', () => {
     expect(hb.get('box-b')!.quantity).toBe(2)
   })
 
+  it('is recognised by an item far down a long list', async () => {
+    for (let i = 0; i < 1001; i++) hb.addItem(`screw-${i}`, `Винт ${i}`, 'shelf-b')
+    hb.addItem('drill', 'Дрель', 'box')
+    await expect(service.execute(boxMove({ quantity: 1 }), ACTOR)).rejects.toMatchObject({ code: 'VALIDATION' })
+  })
+
+  it('is looked up once for previews that coincide, and anew for every move', async () => {
+    const reads: string[] = []
+    hb.setFault((method, args, when) => {
+      if (when === 'before' && method === 'listItems' && !(args[0] as { parentIds?: string[] }).parentIds) reads.push(method)
+    })
+    const { opId: _op, mergeIntoId: _merge, ...preview } = boxMove({ quantity: 1 })
+    await Promise.all(Array.from({ length: 5 }, () => service.preview(preview)))
+    expect(reads).toHaveLength(1)
+    await service.preview(preview)
+    expect(reads).toHaveLength(2)
+    await Promise.all([service.preview(preview), service.execute(boxMove({ quantity: 1 }), ACTOR)])
+    expect(reads).toHaveLength(4)
+  })
+
   it('is not deleted when something was put into it during the merge', async () => {
     failOnce('patchEntity', 'after')
     const request = boxMove({ mergeIntoId: 'box-b' })
@@ -263,7 +283,39 @@ describe('repeating a request with a lost answer', () => {
     expect(hb.get('clips')!.quantity).toBe(50)
   })
 
+  it.each([
+    ['moved the target record to another shelf', 'before', { parent: { id: 'shelf-c', name: 'Полка 03' } }, 'needs_attention', 25],
+    ['archived the target record', 'before', { archived: true }, 'needs_attention', 25],
+    ['moved the target record after the quantity was added', 'after', { parent: { id: 'shelf-c', name: 'Полка 03' } }, 'done', 45],
+  ] as const)('when a person has %s', async (_, when, change, status, quantity) => {
+    hb.addItem('clips', 'Крокодилы', 'shelf-a', { quantity: 50 })
+    hb.addItem('clips-b', 'Крокодилы', 'shelf-b', { quantity: 25 })
+    failOnce('patchEntity', when)
+    await service.execute(input({ itemId: 'clips', quantity: 20, expectedQuantity: 50, mergeIntoId: 'clips-b' }), ACTOR)
+    Object.assign(hb.get('clips-b')!, change)
+    expect(await service.resumePending()).toMatchObject([{ status }])
+    expect(hb.get('clips-b')!.quantity).toBe(quantity)
+  })
+
   const router = () => input({ itemId: 'router', expectedQuantity: 1 })
+
+  it('does not say that nothing changed when a refusal follows a 500', async () => {
+    const answers = [500, 400]
+    hb.setFault((method, _args, when) => {
+      if (method === 'patchEntity' && when === 'before') throw new HomeboxError(answers.shift()!, 'refused')
+    })
+    expect(await service.execute(router(), ACTOR)).toMatchObject({ status: 'needs_attention' })
+  })
+
+  it('does not take a new record with another quantity for the finished one', async () => {
+    failOnce('patchEntity', 'before')
+    await service.execute(input(), ACTOR)
+    // A person has put the copy on the target shelf, still with the quantity of the source.
+    const copy = hb.items().find(i => i.name.startsWith('[hbt:'))!
+    await hb.port.patchEntity({ id: copy.id, parentId: 'shelf-b' })
+    expect(await service.resumePending()).toMatchObject([{ status: 'needs_attention' }])
+    expect(hb.get('switches')!.quantity).toBe(3)
+  })
 
   it('does not take the record from where a person has put it since', async () => {
     hb.addLocation('shelf-c', 'Полка 03')
@@ -370,6 +422,38 @@ describe('a copy with a lost answer', () => {
     expect(hb.items()).toHaveLength(3)
   })
 
+  it('is waited for again after every new request', async () => {
+    let requests = 0
+    hb.setFault((method, _args, when) => {
+      if (method !== 'duplicateEntity' || when !== 'before') return
+      requests++
+      throw new HomeboxError(0, 'timeout')
+    })
+    await service.execute(input(), ACTOR)
+    clock += 120_000
+    await service.resumePending()
+    clock += 60_000
+    await service.resumePending()
+    expect(requests).toBe(2)
+  })
+
+  it('goes to a person when several are found, or when it was archived', async () => {
+    failOnce('duplicateEntity', 'after')
+    const several = input()
+    await service.execute(several, ACTOR)
+    hb.addItem('second', `${copyMarker(several.opId)}D-Link DGS-1005C`, 'shelf-a', { quantity: 3 })
+    expect(await service.resumePending()).toMatchObject([{ status: 'needs_attention', message: expect.stringContaining('несколько копий') }])
+
+    failOnce('duplicateEntity', 'after')
+    const archived = input()
+    await service.execute(archived, ACTOR)
+    const count = hb.items().length
+    hb.items().find(i => i.name.startsWith(copyMarker(archived.opId)))!.archived = true
+    clock += 600_000
+    expect(await service.resumePending()).toMatchObject([{ status: 'needs_attention', message: expect.stringContaining('архив') }])
+    expect(hb.items()).toHaveLength(count)
+  })
+
   it('from an old journal without the time of the request waits from the first look', async () => {
     failOnce('duplicateEntity', 'before')
     const request = input()
@@ -410,6 +494,30 @@ describe('a record of an unfinished operation', () => {
     expect((await service.execute(input({ expectedQuantity: 2, mergeIntoId: 'switches-b' }), ACTOR)).status).toBe('done')
   })
 
+  it('refuses to add to it from another record', async () => {
+    const same = { manufacturer: 'D-Link', modelNumber: 'DGS-1005C' }
+    hb.addItem('switches-b', 'D-Link DGS-1005C', 'shelf-b', { quantity: 12, ...same })
+    failOnce('patchEntity', 'before')
+    await service.execute(input({ itemId: 'switches-b', targetLocationId: 'wh1', expectedLocationId: 'shelf-b', quantity: 12, expectedQuantity: 12 }), ACTOR)
+    await expect(service.execute(input({ mergeIntoId: 'switches-b' }), ACTOR)).rejects.toMatchObject({ code: 'BUSY' })
+    expect(hb.get('switches-b')!.quantity).toBe(12)
+  })
+
+  it('refuses to move the new record of a split until it is finished', async () => {
+    failOnce('renameEntity', 'after')
+    await service.execute(input({ quantity: 2 }), ACTOR)
+    const copy = hb.items().find(i => i.id.startsWith('copy-'))!
+    expect(copy.name).toBe('D-Link DGS-1005C')
+    await expect(service.execute(input({ itemId: copy.id, targetLocationId: 'shelf-a', expectedLocationId: 'shelf-b', expectedQuantity: 2 }), ACTOR))
+      .rejects.toMatchObject({ code: 'BUSY' })
+  })
+
+  it('does not offer to add to a half-made copy', async () => {
+    hb.addItem('half', `${copyMarker('0a0a0a0a-0a0a-4a0a-8a0a-0a0a0a0a0a0a')}D-Link DGS-1005C`, 'shelf-b', { quantity: 3, manufacturer: 'D-Link', modelNumber: 'DGS-1005C' })
+    const { opId: _op, mergeIntoId: _merge, ...preview } = input()
+    expect(await service.preview(preview)).toMatchObject({ kind: 'split', mergeCandidates: [], suggestedMergeIntoId: null })
+  })
+
   it('refuses to move a half-made copy', async () => {
     failOnce('duplicateEntity', 'after')
     await service.execute(input(), ACTOR)
@@ -430,11 +538,64 @@ describe('a record of an unfinished operation', () => {
     hb.setFault(null)
 
     service = restart()
-    expect(service.getResult(first.opId)).toMatchObject({ status: 'needs_attention', message: expect.stringContaining('Несколько незавершённых') })
-    expect(service.getResult('op-second')!.status).toBe('needs_attention')
+    expect(await service.getResult(first.opId)).toMatchObject({ status: 'needs_attention', message: expect.stringContaining('Несколько незавершённых') })
+    expect((await service.getResult('op-second'))!.status).toBe('needs_attention')
     // The unrelated one is finished as usual.
     expect(await service.resumePending()).toMatchObject([{ status: 'done', source: { id: 'router' } }])
     expect(total('D-Link DGS-1005C')).toBe(3)
+  })
+})
+
+describe('a question about an operation that is still being accepted', () => {
+  /** Homebox does not answer until `release` is called. */
+  function slowHomebox() {
+    let release!: () => void
+    const held = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    service = createTransferService({
+      homebox: { ...hb.port, getEntity: async (id) => {
+        await held
+        return hb.port.getEntity(id)
+      } },
+      journal,
+      now: () => new Date(clock),
+    })
+    return release
+  }
+
+  it('waits for the end instead of saying that there is no such operation', async () => {
+    const release = slowHomebox()
+    const request = input()
+    const done = service.execute(request, ACTOR)
+    const answer = service.getResult(request.opId)
+    release()
+    expect(await answer).toMatchObject({ opId: request.opId, status: 'done' })
+    await done
+
+    const refused = input({ expectedQuantity: 99 })
+    const refusal = expect(service.execute(refused, ACTOR)).rejects.toMatchObject({ code: 'STALE' })
+    expect(await service.getResult(refused.opId)).toBeNull()
+    await refusal
+  })
+
+  it('does not wait forever', async () => {
+    vi.useFakeTimers()
+    try {
+      const release = slowHomebox()
+      const request = input()
+      const done = service.execute(request, ACTOR)
+      const answer = expect(service.getResult(request.opId)).rejects.toMatchObject({ code: 'BUSY' })
+      await vi.advanceTimersByTimeAsync(10_000)
+      await answer
+      vi.useRealTimers()
+      release()
+      await done
+      expect(await service.getResult(request.opId)).toMatchObject({ status: 'done' })
+    }
+    finally {
+      vi.useRealTimers()
+    }
   })
 })
 
@@ -531,9 +692,9 @@ describe('journal entries', () => {
     const stored = journal.get('legacy')!
     const { actor: _actor, createdAt: _at, ...oldResult } = stored.result!
     journal.update({ ...stored, actor: undefined, result: oldResult as typeof stored.result })
-    expect(service.getResult('legacy')).toMatchObject({ actor: null, createdAt: stored.createdAt, status: 'done' })
+    expect(await service.getResult('legacy')).toMatchObject({ actor: null, createdAt: stored.createdAt, status: 'done' })
     expect(service.listJournal({ from: '2000-01-01T00:00:00Z', to: '2100-01-01T00:00:00Z' })[0]!.actor).toBeNull()
-    expect(service.getResult('missing')).toBeNull()
+    expect(await service.getResult('missing')).toBeNull()
   })
 })
 
