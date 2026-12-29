@@ -24,7 +24,7 @@ export interface TestConfig {
 const H3_GLOBALS = [
   'defineEventHandler', 'getRouterParam', 'getQuery', 'readBody', 'setResponseHeaders', 'setCookie',
   'deleteCookie', 'getCookie', 'getRequestHeader', 'getRequestProtocol', 'createError',
-  'toWebRequest',
+  'getRequestURL',
 ] as const
 
 // Mutable holders: globals are installed once per test file, the instances change per test.
@@ -228,7 +228,7 @@ export async function createTestServer(config: Partial<TestConfig> = {}) {
     transfers,
     journal,
     config: current.config,
-    handle,
+    app,
     request,
     signIn,
     withPeople,

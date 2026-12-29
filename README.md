@@ -143,7 +143,7 @@ Claude Code и другие MCP-клиенты могут искать вещи 
    экране, ни в истории команд его нет.
 
    ```sh
-   (umask 077; mkdir -p ~/.config/sklad; f=$(mktemp ~/.config/sklad/XXXXXX); docker compose exec -T terminal node mcp-token.mjs issue 'Иван Петров' 'Claude Code, ноутбук' > "$f" && mv -f "$f" ~/.config/sklad/token || rm -f "$f")
+   (umask 077; mkdir -p ~/.config/sklad; f=$(mktemp ~/.config/sklad/XXXXXX); docker compose exec -T terminal node mcp-token.mjs issue 'Иван Петров' 'Claude Code, ноутбук' > "$f" && mv -f "$f" ~/.config/sklad/token || { rm -f "$f"; false; })
    ```
 
    Claude Code на другом компьютере — выполнить на нём, заменив `docker compose … 'Claude Code, ноутбук'` на

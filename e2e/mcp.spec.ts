@@ -77,9 +77,15 @@ test.describe('MCP', () => {
     expect((await call(client, 'search_items', { query: name })).data.items).toEqual([])
     expect(await call(client, 'get_item', { itemId: item.id })).toMatchObject({ isError: true, data: { code: 'NOT_FOUND' } })
     expect((await call(client, 'get_location', { locationId: shelf.id })).data.items).toEqual([])
+    const archivedShelf = await hb.request<Record<string, unknown>>('GET', `/entities/${shelf.id}`)
+    await hb.request('PUT', `/entities/${shelf.id}`, {
+      ...archivedShelf, parentId: warehouse.id, entityTypeId: (archivedShelf.entityType as { id: string }).id, tagIds: [], archived: true,
+    })
+    expect((await call(client, 'get_location', { locationId: warehouse.id })).data.sublocations).toEqual([])
+    expect(await call(client, 'get_location', { locationId: shelf.id })).toMatchObject({ isError: true, data: { code: 'NOT_FOUND' } })
 
     tokenCommand('revoke', tokenCommand('list').split('\n').find(line => line.includes('\te2e\t'))!.split('\t')[0]!)
-    await expect(call(client, 'list_tags')).rejects.toThrow()
+    await expect(call(client, 'list_tags')).rejects.toThrow('Нужен действующий токен')
     await client.close()
   })
 
@@ -101,7 +107,7 @@ test.describe('MCP', () => {
     expect((await request.get('/api/items/all', { headers: { authorization: `Bearer ${token}` } })).status()).toBe(401)
     expect((await request.get('/.well-known/oauth-protected-resource/mcp')).status()).toBe(404)
 
-    // An endless body without a declared length must not hang or kill the terminal.
+    // A large body without a declared length: refused, and the terminal lives on.
     const chunked = await fetch(`${TERMINAL_URL}/mcp`, {
       method: 'POST',
       headers: { ...HTTPS, 'content-type': 'application/json', 'authorization': `Bearer ${token}` },

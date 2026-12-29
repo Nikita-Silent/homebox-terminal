@@ -52,6 +52,12 @@ describe('employees', () => {
     await expect(auth.updateUser(staff.id, { active: false })).rejects.toThrow('хотя бы один администратор')
   })
 
+  it('keeps an employee disabled when that happens while a new PIN is being saved', async () => {
+    const user = await auth.createUser({ name: 'Анна', pin: '4826', role: 'staff' })
+    await Promise.all([auth.updateUser(user.id, { pin: '5093' }), auth.updateUser(user.id, { active: false })])
+    expect(auth.listUsers()).toEqual([expect.objectContaining({ active: false })])
+  })
+
   it('reports unknown employees', async () => {
     await expect(auth.updateUser('nope', { active: false })).rejects.toMatchObject({ code: 'NOT_FOUND' })
     await expect(auth.signIn('nope', '1234')).rejects.toMatchObject({ code: 'NOT_FOUND' })

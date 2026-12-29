@@ -1,10 +1,14 @@
 import { execFileSync, spawn } from 'node:child_process'
 import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs'
+import { createServer, request as httpRequest } from 'node:http'
+import type { IncomingHttpHeaders, Server } from 'node:http'
+import type { AddressInfo, Socket } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/client'
 import type { MockInstance } from 'vitest'
+import { toNodeListener } from 'h3'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { TestServer } from '../test/nitro'
 import { HomeboxError } from '../homebox/client'
@@ -12,19 +16,25 @@ import { createTestServer, HOST } from '../test/nitro'
 
 let dir: string
 let s: TestServer
+// /mcp reads the body from the Node stream, so it is tested over real HTTP.
+let server: Server
 let logs: MockInstance[]
 const clients: Client[] = []
 
 beforeEach(async () => {
   logs = (['info', 'warn', 'error', 'log'] as const).map(level => vi.spyOn(console, level).mockImplementation(() => {}))
   dir = mkdtempSync(join(tmpdir(), 'hbt-mcp-'))
-  s = await createTestServer({ journalPath: join(dir, 'journal.sqlite'), allowedHosts: HOST })
+  s = await createTestServer({ journalPath: join(dir, 'journal.sqlite'), allowedHosts: `${HOST},127.0.0.1` })
   s.setNow(new Date())
+  server = createServer((req, res) => toNodeListener(s.app)(req, res))
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
   await s.auth.createUser({ name: 'Админ', pin: '604918', role: 'admin' })
   await s.auth.createUser({ name: 'Иван Петров', pin: '4826', role: 'staff' })
 })
 afterEach(async () => {
   await Promise.all(clients.splice(0).map(client => client.close()))
+  server.closeAllConnections()
+  server.close()
   s.close()
   rmSync(dir, { recursive: true })
   vi.restoreAllMocks()
@@ -49,28 +59,31 @@ function rows() {
 const everyLog = () => JSON.stringify(logs.flatMap(log => log.mock.calls).map(call => call.map(arg => arg instanceof Error ? `${arg.message} ${arg.stack}` : arg)))
 
 const list = { jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }
+const mcpUrl = () => `http://127.0.0.1:${(server.address() as AddressInfo).port}/mcp`
+const mcpHeaders = (token: string | null) => ({
+  'host': HOST,
+  'x-forwarded-proto': 'https',
+  'accept': 'application/json, text/event-stream',
+  'content-type': 'application/json',
+  ...(token === null ? {} : { authorization: `Bearer ${token}` }),
+})
+/** `fetch` would not let a test choose the Host. */
 function post(token: string | null, headers: Record<string, string> = {}, body: unknown = list) {
-  return s.request('POST', '/mcp', {
-    body,
-    headers: {
-      'x-forwarded-proto': 'https',
-      'accept': 'application/json, text/event-stream',
-      ...(token === null ? {} : { authorization: `Bearer ${token}` }),
-      ...headers,
-    },
+  return new Promise<{ status: number, headers: IncomingHttpHeaders, text: string, message: () => string }>((resolve, reject) => {
+    const request = httpRequest(mcpUrl(), { method: 'POST', headers: { ...mcpHeaders(token), ...headers } }, async (response) => {
+      let text = ''
+      for await (const chunk of response.setEncoding('utf8')) text += chunk
+      resolve({ status: response.statusCode!, headers: response.headers, text, message: () => JSON.parse(text).message })
+    })
+    request.on('error', reject)
+    request.end(typeof body === 'string' ? body : JSON.stringify(body))
   })
 }
 
 async function connect(token: string) {
   const client = new Client({ name: 'test', version: '1' })
-  await client.connect(new StreamableHTTPClientTransport(new URL(`https://${HOST}/mcp`), {
-    requestInit: { headers: { authorization: `Bearer ${token}` } },
-    fetch: (url, init) => {
-      const headers = new Headers(init?.headers)
-      headers.set('host', HOST)
-      headers.set('x-forwarded-proto', 'https')
-      return s.handle(new Request(url, { ...init, headers }))
-    },
+  await client.connect(new StreamableHTTPClientTransport(new URL(mcpUrl()), {
+    requestInit: { headers: { 'x-forwarded-proto': 'https', 'authorization': `Bearer ${token}` } },
   }))
   clients.push(client)
   return client
@@ -108,7 +121,7 @@ describe('who is let in', () => {
   })
 
   it('refuses in the order of the spec: HTTPS, Host, Origin, token', async () => {
-    const message = async (headers: Record<string, string>) => (await post(null, headers)).body.message
+    const message = async (headers: Record<string, string>) => (await post(null, headers)).message()
     expect(await message({ 'x-forwarded-proto': 'http', 'host': 'evil.example', 'origin': 'null' })).toContain('HTTPS')
     expect(await message({ host: 'evil.example', origin: 'null' })).toContain('Хост')
     expect(await message({ origin: 'null' })).toContain('чужого сайта')
@@ -118,7 +131,7 @@ describe('who is let in', () => {
   async function expect401(token: string | null, headers: Record<string, string> = {}) {
     const response = await post(token, headers)
     expect(response.status).toBe(401)
-    expect(response.headers.get('www-authenticate')).toBe('Bearer')
+    expect(response.headers['www-authenticate']).toBe('Bearer')
   }
 
   it('refuses a missing, malformed or unknown token with 401', async () => {
@@ -201,8 +214,55 @@ describe('who is let in', () => {
     }
     expect((await post(token, {}, sized(64 * 1024))).status).toBe(200)
     expect((await post(token, {}, sized(64 * 1024 + 1))).status).toBe(413)
-    // No token — no reading of the body.
+    // The size comes before the type, the token before the size.
+    expect((await post(token, { 'content-type': 'text/plain' }, sized(64 * 1024 + 1))).status).toBe(413)
     expect((await post(null, {}, sized(64 * 1024 + 1))).status).toBe(401)
+  })
+
+  it('stops receiving a body that is too large, instead of only answering 413', async () => {
+    const socket = new Promise<Socket>(resolve => server.once('connection', resolve))
+    const upload = httpRequest(mcpUrl(), { method: 'POST', headers: mcpHeaders(issue()) })
+    const status = new Promise(resolve => upload.on('response', response => resolve(response.resume().statusCode)))
+    const closed = new Promise(resolve => upload.on('close', resolve))
+    upload.on('error', () => {})
+    // An endless upload: it ends only when the terminal hangs up.
+    const chunk = Buffer.alloc(16 * 1024, 'x')
+    const feed = setInterval(() => upload.write(chunk), 1)
+    expect(await status).toBe(413)
+    await closed
+    clearInterval(feed)
+    expect((await socket).destroyed).toBe(true)
+    expect((await socket).bytesRead).toBeLessThan(1024 * 1024)
+  })
+
+  it('refuses a batch of calls, even behind a byte order mark', async () => {
+    const token = issue()
+    const batch = await post(token, {}, [list, { ...list, id: 2 }])
+    expect(batch).toMatchObject({ status: 400 })
+    expect(batch.message()).toContain('Пакеты')
+    const marked = await post(token, {}, `\uFEFF ${JSON.stringify([list])}`)
+    expect(marked).toMatchObject({ status: 400 })
+    expect(marked.message()).toContain('Пакеты')
+  })
+
+  it('does not keep a subscription open: the tool list never changes', async () => {
+    const version = '2026-07-28'
+    const response = await post(issue(), { 'mcp-protocol-version': version, 'mcp-method': 'subscriptions/listen' }, {
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'subscriptions/listen',
+      params: {
+        notifications: { toolsListChanged: true },
+        _meta: {
+          'io.modelcontextprotocol/protocolVersion': version,
+          'io.modelcontextprotocol/clientInfo': { name: 'test', version: '1' },
+          'io.modelcontextprotocol/clientCapabilities': {},
+        },
+      },
+    })
+    // The whole answer has arrived, so the stream is closed: the SDK ends it when the list cannot change.
+    expect(response.status).toBe(200)
+    expect(response.text).toContain('"resultType":"complete"')
   })
 
   it('answers 404 where clients look for OAuth', async () => {
@@ -235,8 +295,11 @@ describe('reading tools', () => {
     const names = async (query: string) => (await call(client, 'search_items', { query })).data().items.map((i: { name: string }) => i.name)
     expect(await names('крокодилы')).toEqual(['Крокодилы'])
     expect(await names(uid)).toEqual(['Крокодилы', `Щипцы, пара к ${uid}`])
-    // The text search found one; the exact UID is on top of it.
-    expect((await call(client, 'search_items', { query: uid })).data().total).toBe(1)
+    // The text search found one; the exact UID is on top of it. The terminal counts what it shows.
+    expect((await call(client, 'search_items', { query: uid })).data()).toEqual({ items: expect.any(Array), total: 1 })
+    const cookie = await s.signIn('Иван Петров', '4826')
+    const screen = await s.request('GET', '/api/items', { headers: { cookie }, query: { q: uid } })
+    expect(screen.body).toEqual({ items: expect.any(Array), total: 2 })
   })
 
   it('returns a card with notes, tags and fields, and without money', async () => {
@@ -269,6 +332,17 @@ describe('reading tools', () => {
     expect(data().items.map((i: { name: string }) => i.name)).toEqual(['Крокодилы', 'D-Link DGS-1005C'])
   })
 
+  it('hides an archived shelf, but the terminal still shows it', async () => {
+    const names = (data: { sublocations: { name: string }[] }) => data.sublocations.map(l => l.name)
+    s.hb.addLocation('eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee', 'Полка 02', s.ids.warehouse1)
+    s.hb.get(s.ids.shelf1)!.archived = true
+    expect(names((await call(client, 'get_location', { locationId: s.ids.warehouse1 })).data())).toEqual(['Полка 02'])
+    expect((await call(client, 'get_location', { locationId: s.ids.shelf1 })).data().code).toBe('NOT_FOUND')
+    const cookie = await s.signIn('Иван Петров', '4826')
+    expect(names((await s.request('GET', `/api/locations/${s.ids.warehouse1}`, { headers: { cookie } })).body)).toEqual(['Полка 01', 'Полка 02'])
+    expect((await s.request('GET', `/api/locations/${s.ids.shelf1}`, { headers: { cookie } })).status).toBe(200)
+  })
+
   it('answers NOT_FOUND for archived and unknown records and for the wrong kind', async () => {
     s.hb.get(s.ids.clips)!.archived = true
     for (const [tool, args] of [
@@ -292,11 +366,12 @@ describe('reading tools', () => {
       ['search_items', { query: 'x', limit: 1000 }],
       ['get_item', { itemId: '../users' }],
       ['get_location_tree', { withItems: true }],
-      ['transfer_item', { itemId: s.ids.switches }],
     ] as const) {
-      const refused = await call(client, tool, args).then(r => r.isError, () => true)
-      expect(refused, `${tool} ${JSON.stringify(args)}`).toBe(true)
+      const refused = await call(client, tool, args)
+      expect(refused.isError).toBe(true)
+      expect(refused.text).toContain(`Input validation error: Invalid arguments for tool ${tool}`)
     }
+    await expect(call(client, 'transfer_item', { itemId: s.ids.switches })).rejects.toThrow('Tool transfer_item not found')
     expect(asked).not.toHaveBeenCalled()
   })
 })
@@ -394,7 +469,24 @@ describe('mcp-token.mjs', () => {
     expect(cli('list')).not.toContain(token)
     cli('revoke', id!)
     expect(cli('list')).toBe('')
-    expect(failure('revoke', id!)).toMatchObject({ status: 1 })
+    // Neither an unknown id nor a token pasted by mistake is echoed.
+    for (const argument of [id!, token]) {
+      const { status, stdout, stderr } = failure('revoke', argument)
+      expect({ status, stdout }).toEqual({ status: 1, stdout: '' })
+      expect(stderr).toContain('Такого токена нет')
+      expect(stderr).not.toContain(argument)
+    }
+  })
+
+  it('explains a database it cannot use in one line, without a stack trace', () => {
+    const db = new DatabaseSync(join(dir, 'journal.sqlite'))
+    db.exec('DROP TABLE api_tokens')
+    db.close()
+    for (const args of [['issue', 'Иван Петров', 'x'], ['list'], ['revoke', ivan().id]]) {
+      const { status, stdout, stderr } = failure(...args)
+      expect({ status, stdout }).toEqual({ status: 1, stdout: '' })
+      expect(stderr.trim().split('\n').filter(line => !line.includes('Warning'))).toEqual([expect.stringContaining('База терминала занята или не подходит')])
+    }
   })
 
   it('refuses anything else, and does not create a database', () => {
@@ -423,16 +515,16 @@ describe('database file', () => {
   }
 
   it('waits for a busy database: the command, the sign-in service and the journal', async () => {
-    const command = await whileLocked(700, issue)
+    const command = await whileLocked(500, issue)
     expect((await post(command.result)).status).toBe(200)
 
     const token = await s.auth.signIn(ivan().id, '4826')
-    const signOut = await whileLocked(700, () => s.auth.signOut(token.token))
-    expect(signOut.waited).toBeGreaterThan(300)
+    const signOut = await whileLocked(500, () => s.auth.signOut(token.token))
+    expect(signOut.waited).toBeGreaterThan(200)
     expect(s.auth.authenticate(token.token)).toBeNull()
 
-    const purge = await whileLocked(700, () => s.journal.deleteBefore('2000-01-01T00:00:00Z'))
-    expect(purge.waited).toBeGreaterThan(300)
+    const purge = await whileLocked(500, () => s.journal.deleteBefore('2000-01-01T00:00:00Z'))
+    expect(purge.waited).toBeGreaterThan(200)
   })
 
   it('opens a file made before tokens existed, keeps its data and can issue a token', async () => {
@@ -444,7 +536,7 @@ describe('database file', () => {
     db.exec(`INSERT INTO transfers (op_id, status, record, created_at, updated_at) VALUES ('op', 'done', '{}', '2026-01-01', '2026-01-01')`)
     const before = snapshot()
 
-    s = await createTestServer({ journalPath: join(dir, 'journal.sqlite'), allowedHosts: HOST })
+    s = await createTestServer({ journalPath: join(dir, 'journal.sqlite'), allowedHosts: `${HOST},127.0.0.1` })
     s.setNow(new Date())
     expect(snapshot()).toEqual(before)
     db.close()

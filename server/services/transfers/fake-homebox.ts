@@ -90,7 +90,11 @@ export function createFakeHomebox() {
   }
 
   const port: HomeboxPort = {
-    getEntity: id => call('getEntity', [id], () => mustGet(id)),
+    getEntity: id => call('getEntity', [id], () => {
+      const e = mustGet(id)
+      // Items inside an Item are not reported here, only locations are.
+      return { ...e, children: [...entities.values()].filter(c => c.entityType.isLocation && c.parent?.id === id) }
+    }),
 
     listItems: params => call('listItems', [params], (): HbEntityList => {
       const q = params.q?.trim()

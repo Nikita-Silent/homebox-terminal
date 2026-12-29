@@ -60,8 +60,12 @@ Claude Code ──HTTPS──► reverse proxy ──HTTP──► термин�
 - Выборка выносится из обработчиков `server/api/items` и `server/api/locations` в общие функции. Заметки, теги и
   поля добавляет MCP: экранам терминала они не нужны.
 - `total` — сколько нашёл текстовый поиск Homebox. Вещь с точно таким UID идёт первой и в `total` может не входить.
-- Homebox отдаёт дерево только на 11 уровней (опыт), терминал — тоже. Об этом говорит описание инструмента.
+- Homebox отдаёт дерево только на 11 уровней (опыт), терминал — тоже. Об этом говорит описание инструмента. Вложенные
+  полки `get_location` берёт из `children`, поэтому глубина ему не мешает.
 - Место вещи — её родитель, как в терминале. Архивных вещей для MCP нет: поиск их не показывает, остальное отвечает `NOT_FOUND`.
+- Архивная полка: `get_location` отвечает `NOT_FOUND` и среди вложенных её не показывает. В `GET /entities/tree` признака архива
+  нет, поэтому в `get_location_tree` она есть, и описание инструмента об этом говорит.
+- Значение поля с датой Homebox не отдаёт: оно приходит пустой строкой.
 
 ### 3.2. Операции и перемещение — право перемещать
 
@@ -185,6 +189,7 @@ Claude Code ──HTTPS──► reverse proxy ──HTTP──► термин�
   последней записи Homebox выдаёт снова, старая этикетка укажет на новую вещь.
 - **Частоту вызовов не ограничиваем.** Зациклившаяся модель может нагрузить терминал или создать много записей. Останавливает
   отзыв токена, следы видны в журнале.
+- **Уход клиента не прерывает чтение:** запросы к Homebox доработают сами, предел — 15 с.
 
 ## 5. Хранение
 
@@ -230,8 +235,9 @@ CREATE TABLE IF NOT EXISTS api_tokens (
 - **В образе** сейчас только `.output`. Команда — файл `scripts/mcp-token.mjs` без зависимостей, в последний этап Dockerfile
   добавляется `COPY scripts/mcp-token.mjs ./`. Путь к базе — из `NUXT_JOURNAL_PATH`.
 - **Запись при работающем терминале:** один короткий запрос. Выпуск — `INSERT … SELECT … FROM users WHERE name = ? AND active = 1`,
-  поэтому одновременное отключение сотрудника не оставит ему токен. Команда и **оба соединения терминала** (`auth/service.ts`,
-  `transfers/journal.ts`) открывают базу с `timeout: 5000`. Сейчас там 0: в опыте 468 ошибок `database is locked`, с ожиданием — 0.
+  поэтому одновременное отключение сотрудника не оставит ему токен. Команда открывает базу с
+  `timeout: 5000`, **оба соединения терминала** (`auth/service.ts`, `transfers/journal.ts`) — с `timeout: 1000`: SQLite синхронный, и
+  пока он ждёт, стоит весь терминал. Раньше там был 0: в опыте 468 ошибок `database is locked`, с ожиданием — 0.
 
 **Право** — точное значение `scope`, каждому соответствует свой список инструментов. Незнакомое значение — 401.
 
@@ -251,7 +257,8 @@ CREATE TABLE IF NOT EXISTS api_tokens (
 4. **Токен** в `Authorization: Bearer`: один запрос к базе проверяет хеш, срок и активность сотрудника. Иначе 401 и
    `WWW-Authenticate: Bearer`. `requireBearerAuth` из SDK не берём: он повторил бы то же и потребовал лишних преобразований. Cookie
    здесь не действует, токен не действует на `/api/`.
-5. **Размер** до 64 КБ, иначе 413.
+5. **Размер** до 64 КБ, иначе 413 и конец приёма. Тело читает сам обработчик: h3 и SDK копили бы его и после отказа.
+6. **Не массив,** иначе 400: старый протокол позволяет до 100 вызовов в одном запросе.
 
 Отдельного выключателя нет: пока не выпущен ни один токен, `/mcp` не пускает никого.
 
@@ -263,12 +270,16 @@ CREATE TABLE IF NOT EXISTS api_tokens (
 
 ```ts
 // server/routes/mcp.ts — схема, не готовый код
-const handler = createMcpHandler(({ authInfo }) => buildServer(authInfo), { responseMode: 'json', maxRequestBodySize: 64 * 1024 })
-export default defineEventHandler((event) => {
+const handler = createMcpHandler(({ authInfo }) => buildServer(authInfo), { responseMode: 'json' })
+export default defineEventHandler(async (event) => {
   const authInfo = authorizeMcp(event) // проверки 1–4; вместо токена внутрь идёт его id
-  return handler.fetch(toWebRequest(event), { authInfo })
+  const body = await readMcpBody(event) // проверки 5–6
+  return handler.fetch(new Request(url, { method, headers /* без Authorization */, body }), { authInfo })
 })
 ```
+
+`responseMode: 'json'` действует для протокола 2026-07-28. Клиенту 2025 года SDK отвечает `text/event-stream` с одним событием.
+`listChanged: false`: список инструментов не меняется, и подписку SDK закрывает сразу.
 
 Проба в настоящей сборке Nuxt 4.6.1 (копия проекта, Node 24, Homebox 0.27.1) прошла без особых настроек: официальный клиент вызвал
 инструменты, Claude Code подключился. Она нашла два места, которые надо закрыть:
@@ -306,7 +317,8 @@ export default defineEventHandler((event) => {
   другие свои инструменты. Спрашивает ли Claude Code человека, зависит от его
   [режима и правил](https://code.claude.com/docs/en/permissions); для перемещений в `sklad` подтверждение лучше оставить.
 - **Ключ Homebox** не выходит из `HomeboxClient`: ответы собираются из перечисленных полей.
-- **Лог:** одна строка на вызов — id токена, инструмент, код, длительность, `opId`. Без заголовков, аргументов и ответов.
+- **Лог:** одна строка на вызов, дошедший до инструмента, — id токена, инструмент, код, длительность, `opId`. Без заголовков, аргументов и ответов.
+  Вызов с неверными полями и незнакомый инструмент SDK отклоняет раньше, строки о них нет.
 
 ## 9. Включение
 
@@ -336,7 +348,7 @@ export default defineEventHandler((event) => {
    экране, ни в истории команд его нет. Начать с чтения; право перемещать (с PR 2) — `issue --transfer`.
 
    ```sh
-   (umask 077; mkdir -p ~/.config/sklad; f=$(mktemp ~/.config/sklad/XXXXXX); docker compose exec -T terminal node mcp-token.mjs issue 'Иван Петров' 'Claude Code, ноутбук' > "$f" && mv -f "$f" ~/.config/sklad/token || rm -f "$f")
+   (umask 077; mkdir -p ~/.config/sklad; f=$(mktemp ~/.config/sklad/XXXXXX); docker compose exec -T terminal node mcp-token.mjs issue 'Иван Петров' 'Claude Code, ноутбук' > "$f" && mv -f "$f" ~/.config/sklad/token || { rm -f "$f"; false; })
    ```
 
    Claude Code на другом компьютере — выполнить на нём, заменив `docker compose … 'Claude Code, ноутбук'` на
@@ -372,7 +384,7 @@ export default defineEventHandler((event) => {
 | № | Что входит | Готово, когда |
 |---|---|---|
 | 0 | Ошибки нынешнего терминала, таблица ниже. MCP нет | На каждую есть тест, который без исправления падает |
-| 1 | `api_tokens`, команда `issue`, `list`, `revoke` в образе, ожидание базы 5 с, `/mcp` с проверками, 404 на `/.well-known/**`, 5 инструментов чтения, скрытие текста ошибок Homebox, ADR 005, «Включение» в README | Claude Code ищет вещи и показывает полки |
+| 1 | `api_tokens`, команда `issue`, `list`, `revoke` в образе, ожидание базы, `/mcp` с проверками, 404 на `/.well-known/**`, 5 инструментов чтения, скрытие текста ошибок Homebox, ADR 005, «Включение» в README | Claude Code ищет вещи и показывает полки |
 | 2 | Флаг `--transfer`, `start_operation`, `get_operation`, `preview_transfer`, `transfer_item`, проверка UID у копий, `via` и пометка в журнале | Сценарии перемещения зелёные, журнал различает MCP |
 | 3, отложен | Сервис `changes`, общая блокировка, `BUSY` и поиск `opId` по двум журналам, `updateEntity` вместо `renameEntity`, `update_item`, `set_quantity`, `set_item_tags`, вкладка «Изменения», уточнение в `PRODUCT.md` | Обрыв проверен на каждом шаге, видно было и стало |
 | 4, отложен | `create_item`, `create_location` | Повтор не даёт дублей, совпадение UID замечено |

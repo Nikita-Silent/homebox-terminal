@@ -73,7 +73,8 @@ export function createAuthService(options: AuthServiceOptions) {
 
   if (options.path !== ':memory:') mkdirSync(dirname(options.path), { recursive: true })
   // The journal connection and mcp-token.mjs write to the same file: wait for them instead of failing.
-  const db = new DatabaseSync(options.path, { timeout: 5000 })
+  // Not for long: SQLite is synchronous, and the whole terminal waits with it.
+  const db = new DatabaseSync(options.path, { timeout: 1000 })
   db.exec(`
     PRAGMA journal_mode = WAL;
     PRAGMA foreign_keys = ON;
@@ -218,6 +219,8 @@ export function createAuthService(options: AuthServiceOptions) {
   }
 
   async function updateUser(id: string, input: UserUpdateInput): Promise<UserAccount> {
+    // Before the row is read: a change made while the PIN is hashed must not be overwritten with old values.
+    const newPinHash = input.pin === undefined ? null : await hashPin(input.pin)
     const row = requireRow(id)
     const role = input.role ?? row.role
     const active = input.active ?? row.active === 1
@@ -234,14 +237,13 @@ export function createAuthService(options: AuthServiceOptions) {
       throw new TransferError('VALIDATION', 'Для администратора задайте новый PIN от 6 до 8 цифр')
     }
 
-    const pinHash = input.pin === undefined ? row.pin_hash : await hashPin(input.pin)
     db.exec('BEGIN IMMEDIATE')
     try {
       db.prepare(`UPDATE users SET name = ?, name_key = ?, pin_hash = ?, role = ?, active = ?,
         failed_attempts = ?, locked_until = ?, updated_at = ? WHERE id = ?`).run(
         name,
         nameKey(name),
-        pinHash,
+        newPinHash ?? row.pin_hash,
         role,
         active ? 1 : 0,
         input.pin === undefined ? row.failed_attempts : 0,

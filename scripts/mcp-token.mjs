@@ -6,11 +6,15 @@ import { existsSync } from 'node:fs'
 import { DatabaseSync } from 'node:sqlite'
 
 const DAY_MS = 86_400_000
+const UUID = /^[\da-f]{8}(-[\da-f]{4}){3}-[\da-f]{12}$/
 
 function fail(message) {
   console.error(message)
   process.exit(1)
 }
+
+// Busy for too long, made by an older version, not a database: one line, no stack trace.
+process.on('uncaughtException', error => fail(`База терминала занята или не подходит (${error.message}). Запустите терминал этой версии и повторите.`))
 
 const path = process.env.NUXT_JOURNAL_PATH
 if (!path || !existsSync(path)) fail('База терминала не найдена: проверьте NUXT_JOURNAL_PATH')
@@ -39,7 +43,10 @@ else if (command === 'list' && !args.length) {
   if (!tokens.length) console.error('Токенов нет')
 }
 else if (command === 'revoke' && args.length === 1) {
-  if (!db.prepare('DELETE FROM api_tokens WHERE id = ?').run(args[0]).changes) fail(`Нет токена ${args[0]}`)
+  // The argument is not echoed: it may be the token itself, pasted by mistake.
+  if (!UUID.test(args[0]) || !db.prepare('DELETE FROM api_tokens WHERE id = ?').run(args[0]).changes) {
+    fail('Такого токена нет. Нужен id из команды list, не сам токен.')
+  }
   console.error(`Токен ${args[0]} отозван`)
 }
 else {
